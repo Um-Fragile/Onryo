@@ -195,10 +195,12 @@ else
   log "User $ONRYO_USER already exists"
 fi
 
-# Add to docker group (only if Docker was installed)
-if [[ $INSTALL_DOCKER -eq 1 ]]; then
-  usermod -aG docker "$ONRYO_USER" || true
-fi
+# The docker group is created unconditionally and the service user joins it
+# (onryo-core.service also lists it in SupplementaryGroups). Without this, Docker
+# installed LATER from the web GUI is unusable by the API until a restart.
+# Note: docker-group membership is root-equivalent on this host.
+getent group docker >/dev/null || groupadd --system docker
+usermod -aG docker "$ONRYO_USER" || true
 
 mkdir -p "$ONRYO_HOME" "$ETC_DIR" "$LOG_DIR"
 chown -R "$ONRYO_USER:$ONRYO_USER" "$ONRYO_HOME" "$LOG_DIR"

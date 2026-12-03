@@ -178,6 +178,7 @@ case "$ACTION" in
   # optional component the operator can add or take away after setup.
   install-docker)
     log "install-docker"
+    getent group docker >/dev/null || groupadd --system docker
     if command -v docker &>/dev/null; then
       log "Docker already installed"
     else

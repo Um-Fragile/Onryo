@@ -9,6 +9,9 @@ Wants=onryo-scan.service onryo-netmgr.service
 Type=simple
 User=onryo
 Group=onryo
+# Always created by install.sh (even without Docker) so this never fails; lets the
+# API use the Docker socket the moment Docker is installed, no restart needed.
+SupplementaryGroups=docker
 WorkingDirectory=/opt/onryo
 ExecStart=/opt/onryo/venv/bin/uvicorn backend.api.app:app --host 0.0.0.0 --port 8080 --workers 2
 Restart=on-failure

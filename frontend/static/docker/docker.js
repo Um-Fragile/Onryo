@@ -1,5 +1,9 @@
 /* Onryo – Docker page */
 
+function escapeHtml(t) {
+  return String(t).replace(/[&<>"']/g, ch => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[ch]));
+}
+
 async function renderDocker() {
   const container = document.getElementById('page-docker');
   container.innerHTML = `
@@ -29,10 +33,13 @@ async function renderDocker() {
 async function loadContainers() {
   let containers;
   try {
-    containers = await fetch('/api/docker/containers?all=true').then(r => r.json());
-  } catch {
+    const res = await fetch('/api/docker/containers?all=true');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+    containers = data;
+  } catch (e) {
     document.getElementById('container-list').innerHTML =
-      '<p style="color:var(--text-muted)">Docker not available on this system.</p>';
+      '<p style="color:var(--text-muted)">' + escapeHtml(e.message || 'Docker not available on this system.') + '</p>';
     return;
   }
 
@@ -75,7 +82,10 @@ function formatPorts(ports) {
 async function loadImages() {
   let images;
   try {
-    images = await fetch('/api/docker/images').then(r => r.json());
+    const res = await fetch('/api/docker/images');
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+    images = data;
   } catch {
     document.getElementById('image-list').innerHTML = '';
     return;
@@ -114,7 +124,11 @@ async function pullImage() {
     body: JSON.stringify({image}),
   });
   if (res.ok) { await loadImages(); alert('Pull complete!'); }
-  else alert('Pull failed: ' + await res.text());
+  else {
+    let msg = await res.text();
+    try { msg = JSON.parse(msg).detail || msg; } catch {}
+    alert('Pull failed: ' + msg);
+  }
 }
 
 async function viewDockerLog(name) {

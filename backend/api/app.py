@@ -37,7 +37,7 @@ from network_manager.ap_manager import APManager
 from docker_manager.docker_manager import (
     list_containers, start_container, stop_container,
     restart_container, remove_container, container_logs, pull_image, list_images,
-)
+    status as docker_status, get_client as docker_get_client)
 from package_manager.package_manager import (
     get_status as pkg_get_status,
     install_docker, remove_docker, install_megacmd, remove_megacmd,
@@ -324,12 +324,29 @@ def api_wifi_remove(ssid: str):
 # ---------------------------------------------------------------------------
 
 def _docker(fn, *args, **kwargs):
-    """Run a docker_manager call, mapping 'Docker not available' (RuntimeError)
-    to a clean 503 so every docker route degrades the same way."""
+    """Run a docker_manager call and map failures to clean HTTP errors:
+    daemon/SDK/permission problems -> 503 with an actionable message,
+    unknown container/image -> 404, other daemon API errors -> 502."""
     try:
         return fn(*args, **kwargs)
     except RuntimeError as exc:
         raise HTTPException(503, str(exc))
+    except Exception as exc:
+        try:
+            import docker.errors as _de
+        except ImportError:
+            raise
+        if isinstance(exc, _de.NotFound):
+            raise HTTPException(404, str(exc))
+        if isinstance(exc, _de.DockerException):
+            raise HTTPException(502, f"Docker error: {exc}")
+        raise
+
+
+@app.get("/api/docker/status")
+async def api_docker_status(_token: str = Depends(require_auth)):
+    """Live Docker health (SDK, binary, socket, daemon reachable, error hint)."""
+    return docker_status()
 
 
 @app.get("/api/docker/containers")
@@ -812,8 +829,7 @@ async def ws_docker_logs(websocket: WebSocket, container_id: str):
         return
     await websocket.accept()
     try:
-        import docker as dockerlib
-        client = dockerlib.from_env()
+        client = docker_get_client()
         container = client.containers.get(container_id)
         for chunk in container.logs(stream=True, follow=True, tail=100):
             line = chunk.decode("utf-8", errors="replace").rstrip()

@@ -38,11 +38,21 @@ def _is_installed(binary: str) -> bool:
     return shutil.which(binary) is not None
 
 
+def _docker_usable() -> bool:
+    """Installed AND the daemon is reachable by the service user right now."""
+    try:
+        from docker_manager.docker_manager import status as _st
+        return bool(_st().get("available"))
+    except Exception:
+        return False
+
+
 def get_status() -> dict:
     """Return install status for every optional package this GUI manages."""
     return {
         "docker": {
             "installed": _is_installed("docker"),
+            "usable": _docker_usable(),
             "label": "Docker",
             "description": "Container runtime used for plugin/container services.",
         },
