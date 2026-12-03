@@ -1,6 +1,6 @@
 # Onryo
 
-Onryo is a self-hosted homelab server management framework.
+Self-hosted homelab server management framework.
 It provides a web UI and REST/WebSocket API for:
 
   - Plugin/container discovery and management
