@@ -11,6 +11,7 @@
   "dhcp_start": "192.168.42.10",
   "dhcp_end": "192.168.42.100",
   "install_docker": true,
+  "purge_wireless_drivers": false,
   "install_megacmd": false,
   "input_lockout": true,
   "input_lockout_grace_seconds": 5,

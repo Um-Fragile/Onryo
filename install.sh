@@ -103,9 +103,25 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
 # install -- re-run driver_setup.sh standalone later (e.g. after a kernel
 # upgrade, or once matching kernel headers are available). This is the base
 # project's job; plugins never detect chipsets or install drivers themselves.
-if [[ -x "$REPO_DIR/driver_setup.sh" ]]; then
+if [[ -f "$REPO_DIR/driver_setup.sh" ]]; then
   log "Setting up wireless adapter drivers (88x2bu / 88XXau / mt7921u)..."
-  "$REPO_DIR/driver_setup.sh" || log "WARNING: driver_setup.sh reported problems; re-run it manually to retry, or use the Network page's 'Install/Update Wireless Drivers' button once Onryo is running."
+  # driver_setup.sh already SKIPS any adapter family whose driver is working
+  # (bound to the plugged-in adapter, or built+installed by DKMS for this
+  # kernel) and rebuilds half-built DKMS entries cleanly. Whether to PURGE
+  # existing out-of-tree drivers first is the operator's call: asked here
+  # (default NO); unattended installs read "purge_wireless_drivers" from the
+  # preseed file (default false).
+  if [[ $NON_INTERACTIVE -eq 0 ]]; then
+    read -rp "Purge existing wireless drivers (DKMS 88x2bu/88XXau etc.) before installing? Only needed if earlier builds are broken. (yes/no) [no]: " PURGE_DRIVERS_ANSWER
+    PURGE_DRIVERS_ANSWER="${PURGE_DRIVERS_ANSWER:-no}"
+  else
+    PURGE_DRIVERS_ANSWER=$(preseed_get "purge_wireless_drivers" "false")
+  fi
+  case "$PURGE_DRIVERS_ANSWER" in
+    yes|y|true|1) DRIVER_PURGE_FLAG="--purge" ;;
+    *)            DRIVER_PURGE_FLAG="--no-purge" ;;
+  esac
+  bash "$REPO_DIR/driver_setup.sh" "$DRIVER_PURGE_FLAG" || log "WARNING: driver_setup.sh reported problems; re-run it manually to retry (sudo ./driver_setup.sh [--purge]), or use the Network page's 'Install/Update Wireless Drivers' button once Onryo is running."
 fi
 
 # ---- Docker (optional) -------------------------------------------------------
