@@ -27,8 +27,13 @@ async function renderDashboard() {
     grid.innerHTML = '<p style="color:var(--text-muted)">No widgets enabled. Configure in System settings.</p>';
   } else {
     grid.innerHTML = activeWidgets.map(w => widgetCard(w)).join('');
-    // Populate with live data
+    // Populate with live data, then keep the monitors fresh while the page is open
     populateWidgets();
+    if (window._dashPoll) clearInterval(window._dashPoll);
+    window._dashPoll = setInterval(() => {
+      if (!document.getElementById('widget-grid')) { clearInterval(window._dashPoll); window._dashPoll = null; return; }
+      if (!document.hidden) populateWidgets();
+    }, 10000);
   }
 
   // Render activity feed
@@ -47,6 +52,7 @@ function widgetCard(w) {
   return `<div class="card" id="widget-${w.widget_key}">
     <div class="card-title">${w.label}</div>
     <div class="card-value" id="wval-${w.widget_key}">—</div>
+    <div class="card-detail" id="wdet-${w.widget_key}" style="font-size:0.75rem;color:var(--text-muted);margin-top:0.35rem;line-height:1.5"></div>
   </div>`;
 }
 
@@ -75,33 +81,65 @@ async function populateWidgets() {
     if (el) el.textContent = `${up} / ${adapters.length} adapters up`;
   } catch {}
 
-  // System resources (battery hidden if not present — handled server-side)
-  const resEl = document.getElementById('wval-system_resources');
-  if (resEl) {
+  // System resources, temperature and battery all come from ONE request.
+  const needRes = ['system_resources', 'temperature', 'battery']
+    .some(k => document.getElementById('wval-' + k));
+  if (needRes) {
+    let res = null;
     try {
       // Auth is attached by the global fetch interceptor in app.js.
-      const res = await fetch('/api/system/resources').then(r => r.json());
-      // Shape: {cpu:{percent}, memory:{percent}, disk:[{mountpoint,percent},...]}.
-      const disk = Array.isArray(res.disk)
-        ? (res.disk.find(d => d.mountpoint === '/') || res.disk[0] || {})
-        : (res.disk || {});
-      const fmt = (v) => (v === null || v === undefined ? '—' : v);
-      const cpu = res.cpu && res.cpu.percent != null ? res.cpu.percent : null;
-      const mem = res.memory && res.memory.percent != null ? res.memory.percent : null;
-      resEl.textContent = `CPU ${fmt(cpu)}% · RAM ${fmt(mem)}% · ${fmt(disk.percent)}% disk`;
-    } catch { resEl.textContent = 'See System page'; }
-  }
+      const r = await fetch('/api/system/resources');
+      if (r.ok) res = await r.json();
+    } catch {}
 
-  // Battery
-  const battEl = document.getElementById('wval-battery');
-  if (battEl) {
-    try {
-      const res = await fetch('/api/system/resources').then(r => r.json());
-      const b = res.battery || {};
-      battEl.textContent = b.present
-        ? `${b.percent}% ${b.plugged ? '(charging)' : '(on battery)'}`
-        : 'No battery';
-    } catch { battEl.textContent = '—'; }
+    const resEl = document.getElementById('wval-system_resources');
+    if (resEl) {
+      if (!res) resEl.textContent = 'See System page';
+      else {
+        const disk = Array.isArray(res.disk)
+          ? (res.disk.find(d => d.mountpoint === '/') || res.disk[0] || {})
+          : (res.disk || {});
+        const fmt = (v) => (v === null || v === undefined ? '—' : v);
+        const cpu = res.cpu && res.cpu.percent != null ? res.cpu.percent : null;
+        const mem = res.memory && res.memory.percent != null ? res.memory.percent : null;
+        const t = res.temperature_summary || {};
+        const temp = t.available && t.cpu_c != null ? ` · ${Math.round(t.cpu_c)}°C` : '';
+        resEl.textContent = `CPU ${fmt(cpu)}% · RAM ${fmt(mem)}% · ${fmt(disk.percent)}% disk${temp}`;
+      }
+    }
+
+    const tEl = document.getElementById('wval-temperature');
+    if (tEl) {
+      const t = res && res.temperature_summary;
+      const det = document.getElementById('wdet-temperature');
+      const colors = {ok: 'var(--success, #3fb950)', warm: 'var(--warning, #d29922)', hot: 'var(--danger, #f85149)'};
+      if (!t || !t.available) {
+        tEl.textContent = 'No sensors';
+        tEl.style.color = '';
+        if (det) det.textContent = t && t.error ? t.error : 'No temperature sensors found on this system.';
+      } else {
+        const main = t.cpu_c != null ? t.cpu_c : t.max_c;
+        const lvl = t.cpu_c != null ? (t.cpu_level || t.level) : t.level;
+        tEl.textContent = `${Math.round(main)}°C`;
+        tEl.style.color = colors[lvl] || '';
+        tEl.title = t.cpu_c != null ? `CPU (${t.cpu_label})` : `Hottest: ${t.max_label}`;
+        if (det) {
+          const esc = (x) => String(x).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+          det.innerHTML = (t.cpu_c != null ? `<div>CPU ${esc(t.cpu_label || '')}</div>` : '') +
+            t.sensors.slice(0, 5).map(x =>
+              `<div><span style="color:${colors[x.level] || ''}">●</span> ${esc(x.chip)}${x.label && x.label !== x.chip ? ' ' + esc(x.label) : ''}: ${Math.round(x.current)}°C</div>`
+            ).join('');
+        }
+      }
+    }
+
+    const battEl = document.getElementById('wval-battery');
+    if (battEl) {
+      const b = (res && res.battery) || {};
+      battEl.textContent = res
+        ? (b.present ? `${b.percent}% ${b.plugged ? '(charging)' : '(on battery)'}` : 'No battery')
+        : '—';
+    }
   }
 
   // Purge-missing button (injects into DOM if card present)

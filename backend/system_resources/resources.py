@@ -92,6 +92,100 @@ def get_disk() -> list[dict[str, Any]]:
     return partitions
 
 
+_CPU_CHIPS = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu-thermal", "soc_thermal", "x86_pkg_temp")
+_CPU_PREFERRED_LABELS = ("package id 0", "tctl", "tdie", "cpu")
+
+
+def _sane(v: Any, lo: float = -40.0, hi: float = 200.0) -> float | None:
+    """Sensor values/thresholds are sometimes garbage (e.g. high=65261.85 on NVMe
+    spare sensors, high=critical=0.0 on DIMM sensors); drop anything implausible."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    return f if lo < f < hi and f != 0.0 else None
+
+
+def _level(cur: float, high: float | None, crit: float | None) -> str:
+    warn_at = (high - 15) if high else 75.0
+    hot_at = (crit - 5) if crit else 90.0
+    if cur >= hot_at:
+        return "hot"
+    if cur >= warn_at:
+        return "warm"
+    return "ok"
+
+
+def get_temperature_summary() -> dict[str, Any]:
+    """Dashboard-friendly temperature summary:
+
+      cpu_c      CPU package/Tctl temperature (falls back to the hottest CPU core,
+                 then the hottest sensor overall)
+      max_c      hottest valid sensor on the machine, with max_label
+      level      ok | warm | hot  (from the sensor's own high/critical limits
+                 when they are sane, else 75 / 90 degrees C)
+      sensors    one entry per chip: label, current, level (invalid ones dropped)
+    """
+    if not _HAS_PSUTIL:
+        return {"available": False, "error": "psutil not installed"}
+    try:
+        raw = psutil.sensors_temperatures() if hasattr(psutil, "sensors_temperatures") else {}
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+    if not raw:
+        return {"available": False}
+
+    sensors: list[dict[str, Any]] = []
+    for chip, entries in raw.items():
+        for e in entries:
+            cur = _sane(e.current)
+            if cur is None:
+                continue
+            high, crit = _sane(e.high), _sane(e.critical)
+            sensors.append({
+                "chip": chip,
+                "label": e.label or chip,
+                "current": round(cur, 1),
+                "high": high,
+                "critical": crit,
+                "level": _level(cur, high, crit),
+            })
+    if not sensors:
+        return {"available": False}
+
+    hottest = max(sensors, key=lambda x: x["current"])
+
+    cpu = None
+    cpu_sensors = [x for x in sensors if x["chip"].lower() in _CPU_CHIPS]
+    if cpu_sensors:
+        for want in _CPU_PREFERRED_LABELS:
+            cpu = next((x for x in cpu_sensors if x["label"].lower().startswith(want)), None)
+            if cpu:
+                break
+        cpu = cpu or max(cpu_sensors, key=lambda x: x["current"])
+    cpu_c = cpu["current"] if cpu else None
+
+    # one line per chip (its hottest reading) for the dashboard detail list
+    per_chip: dict[str, dict[str, Any]] = {}
+    for x in sensors:
+        if x["chip"] not in per_chip or x["current"] > per_chip[x["chip"]]["current"]:
+            per_chip[x["chip"]] = x
+    summary_rows = sorted(per_chip.values(), key=lambda x: -x["current"])
+
+    order = {"ok": 0, "warm": 1, "hot": 2}
+    level = max((x["level"] for x in sensors), key=lambda l: order[l])
+    return {
+        "available": True,
+        "cpu_c": cpu_c,
+        "cpu_label": cpu["label"] if cpu else None,
+        "max_c": hottest["current"],
+        "max_label": f"{hottest['chip']} {hottest['label']}".strip(),
+        "level": level,
+        "cpu_level": cpu["level"] if cpu else None,
+        "sensors": summary_rows,
+    }
+
+
 def get_temperatures() -> dict[str, Any]:
     if not _HAS_PSUTIL:
         return _no_psutil()
@@ -167,6 +261,7 @@ def get_all() -> dict[str, Any]:
         "disk": get_disk(),
         "battery": get_battery(),
         "temperatures": get_temperatures(),
+        "temperature_summary": get_temperature_summary(),
         "network_io": get_network_io(),
         "top_processes": get_top_processes(),
     }
