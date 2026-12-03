@@ -228,6 +228,23 @@ def status():
             line(WARN, f"not locked ({st.get('note') or 'idle'})")
     print()
 
+    # ---- MEGA sync ----
+    if shutil.which("mega-sync"):
+        print(c("MEGA sync", "1"))
+        try:
+            mcfg = json.loads((ETC / "mega.json").read_text())
+        except Exception:
+            mcfg = {}
+        mi = unit_info("onryo-megacmd.service")
+        mrun = mi.get("ActiveState") == "active"
+        if mcfg.get("enabled"):
+            line(OK if mrun else BAD, f"sync ENABLED for {mcfg.get('sync_path', '?')}  (MEGAcmd server {mi.get('ActiveState')})")
+            if not mrun:
+                problems.append("MEGA sync is enabled but onryo-megacmd.service is not running")
+        else:
+            line(WARN, f"sync disabled (server {'running' if mrun else 'stopped'}) - enable it on the Services page")
+        print()
+
     # ---- docker ----
     print(c("Docker", "1"))
     if not shutil.which("docker"):
@@ -398,6 +415,11 @@ def start():
     run("systemctl", "reset-failed", "onryo-*", timeout=15)
     order = ["onryo-netmgr.service", "onryo-scan.timer", "onryo-scan.service",
              "onryo-core.service", "onryo-input-guard.service"] + enabled_svc_units()
+    try:
+        if json.loads((ETC / "mega.json").read_text()).get("enabled"):
+            order.append("onryo-megacmd.service")
+    except Exception:
+        pass
     for u in order:
         verb = "start"
         if u == "onryo-netmgr.service":
@@ -421,7 +443,8 @@ def stop():
     order = list(reversed(enabled_svc_units() + [u for u in svc_units() if u not in enabled_svc_units()]))
     order += ["onryo-input-guard.service", "onryo-core.service", "onryo-scan.timer",
               "onryo-scan.service", "onryo-netmgr.service",
-              "onryo-dnsmasq.service", "onryo-hostapd.service"]
+              "onryo-dnsmasq.service", "onryo-hostapd.service",
+              "onryo-megacmd.service"]
     failed = 0
     for u in order:
         i = unit_info(u)

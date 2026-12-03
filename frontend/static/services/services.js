@@ -9,6 +9,7 @@ async function renderServices() {
       <h1 class="page-title">Services</h1>
       <button class="btn btn-primary" onclick="triggerScan()">⟳ Rescan</button>
     </div>
+    <div id="mega-panel"></div>
     <div id="service-list">Loading...</div>
     <!-- Settings modal -->
     <div id="settings-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.7); z-index:100; align-items:center; justify-content:center;" onclick="closeSettings()">
@@ -32,6 +33,7 @@ async function renderServices() {
       </div>
     </div>`;
 
+  if (typeof renderMegaPanel === 'function') renderMegaPanel();
   await refreshServiceList();
 }
 

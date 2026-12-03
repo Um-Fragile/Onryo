@@ -44,6 +44,16 @@ case "$ACTION" in
     systemctl stop "$UNIT"
     ;;
 
+  mega-service)
+    # mega-service on|off : run the headless MEGAcmd server unit (needed for
+    # MEGA login + sync, and so syncs resume after a reboot).
+    case "${1:-}" in
+      on)  log "mega-service on";  systemctl enable --now onryo-megacmd.service ;;
+      off) log "mega-service off"; systemctl disable --now onryo-megacmd.service ;;
+      *)   log "DENIED: mega-service ${1:-}"; exit 1 ;;
+    esac
+    ;;
+
   restart)
     UNIT="$1"
     [[ "$UNIT" == onryo-svc-* ]] || { log "DENIED: restart $UNIT"; exit 1; }

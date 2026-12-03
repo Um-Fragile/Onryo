@@ -1,0 +1,23 @@
+[Unit]
+Description=Onryo MEGAcmd server (headless MEGA sync engine)
+Documentation=https://github.com/meganz/MEGAcmd
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=onryo
+Group=onryo
+Environment=HOME=/opt/onryo
+WorkingDirectory=/opt/onryo
+ExecStart=/usr/bin/mega-cmd-server
+Restart=on-failure
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+# Enabled/disabled on demand from the Services page (privileged helper
+# 'mega-service on|off'); install.sh deliberately does NOT enable it.
+
+[Install]
+WantedBy=multi-user.target

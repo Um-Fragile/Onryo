@@ -13,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Depends, Request
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Depends, Request, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
@@ -38,6 +38,7 @@ from docker_manager.docker_manager import (
     list_containers, start_container, stop_container,
     restart_container, remove_container, container_logs, pull_image, list_images,
     status as docker_status, get_client as docker_get_client)
+from mega_manager import mega_manager as mega
 from package_manager.package_manager import (
     get_status as pkg_get_status,
     install_docker, remove_docker, install_megacmd, remove_megacmd,
@@ -464,6 +465,107 @@ class PullRequest(BaseModel):
 @app.post("/api/docker/images/pull")
 def api_pull(body: PullRequest):
     return _docker(pull_image, body.image)
+
+
+# ---------------------------------------------------------------------------
+# MEGA sync (MEGAcmd) - configure, enable/disable, manage the synced files
+# ---------------------------------------------------------------------------
+
+def _mega(fn, *args, **kwargs):
+    """Run a mega_manager call, mapping MegaError to its HTTP status."""
+    try:
+        return fn(*args, **kwargs)
+    except mega.MegaError as exc:
+        raise HTTPException(exc.status, str(exc))
+    except OSError as exc:
+        raise HTTPException(500, f"File system error: {exc}")
+
+
+@app.get("/api/mega/status")
+def api_mega_status(_token: str = Depends(require_auth)):
+    return _mega(mega.status)
+
+
+class MegaLoginRequest(BaseModel):
+    email: str
+    password: str
+    auth_code: str | None = None
+
+
+@app.post("/api/mega/login")
+def api_mega_login(body: MegaLoginRequest, _token: str = Depends(require_auth)):
+    email = _mega(mega.login, body.email, body.password, body.auth_code)
+    log_event("system", f"Logged in to MEGA as {email}")
+    return {"ok": True, "email": email}
+
+
+@app.post("/api/mega/logout")
+def api_mega_logout(_token: str = Depends(require_auth)):
+    _mega(mega.logout)
+    log_event("system", "Logged out of MEGA (sync disabled)")
+    return {"ok": True}
+
+
+class MegaConfigRequest(BaseModel):
+    sync_path: str
+    remote_path: str = "/"
+
+
+@app.post("/api/mega/config")
+def api_mega_config(body: MegaConfigRequest, _token: str = Depends(require_auth)):
+    st = _mega(mega.configure, body.sync_path, body.remote_path)
+    log_event("system", f"MEGA sync folder set to {st['config']['sync_path']} <-> {st['config']['remote_path']}")
+    return st
+
+
+class MegaEnabledRequest(BaseModel):
+    enabled: bool
+
+
+@app.post("/api/mega/enabled")
+def api_mega_enabled(body: MegaEnabledRequest, _token: str = Depends(require_auth)):
+    st = _mega(mega.enable if body.enabled else mega.disable)
+    log_event("start" if body.enabled else "stop", "MEGA sync")
+    return st
+
+
+@app.get("/api/mega/files")
+def api_mega_files(path: str = "", _token: str = Depends(require_auth)):
+    return _mega(mega.list_files, path)
+
+
+class MegaMkdirRequest(BaseModel):
+    path: str = ""
+    name: str
+
+
+@app.post("/api/mega/files/mkdir")
+def api_mega_mkdir(body: MegaMkdirRequest, _token: str = Depends(require_auth)):
+    _mega(mega.make_dir, body.path, body.name)
+    return {"ok": True}
+
+
+@app.post("/api/mega/files/upload")
+def api_mega_upload(path: str = "", overwrite: bool = False, files: list[UploadFile] = File(...),
+                    _token: str = Depends(require_auth)):
+    done = []
+    for f in files:
+        done.append(_mega(mega.save_upload, path, f.filename or "", f.file, overwrite))
+    log_event("system", f"MEGA folder: uploaded {len(done)} file(s) to /{path}")
+    return {"ok": True, "uploaded": done}
+
+
+@app.get("/api/mega/files/download")
+def api_mega_download(path: str, _token: str = Depends(require_auth)):
+    f = _mega(mega.file_for_download, path)
+    return FileResponse(str(f), filename=f.name)
+
+
+@app.delete("/api/mega/files")
+def api_mega_delete(path: str, recursive: bool = False, _token: str = Depends(require_auth)):
+    _mega(mega.delete_path, path, recursive)
+    log_event("system", f"MEGA folder: deleted /{path}")
+    return {"ok": True}
 
 
 # ---------------------------------------------------------------------------
