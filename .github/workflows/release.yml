@@ -29,9 +29,9 @@ jobs:
       - name: Build archives of every tracked file
         run: |
           mkdir dist
-          git archive --format=zip    --prefix="Onryo-${TAG}/" -o "dist/Onryo-${TAG}.zip"    HEAD
-          git archive --format=tar.gz --prefix="Onryo-${TAG}/" -o "dist/Onryo-${TAG}.tar.gz" HEAD
-          unzip -l "dist/Onryo-${TAG}.zip" | tail -1
+          git archive --format=zip    --prefix="${TAG}/" -o "dist/${TAG}.zip"    HEAD
+          git archive --format=tar.gz --prefix="${TAG}/" -o "dist/${TAG}.tar.gz" HEAD
+          unzip -l "dist/${TAG}.zip" | tail -1
 
       - name: Attach to the release (replaces existing copies)
         run: gh release upload "${TAG}" dist/* --clobber --repo "${{ github.repository }}"
