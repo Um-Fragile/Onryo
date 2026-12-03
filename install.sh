@@ -456,8 +456,15 @@ systemctl enable onryo-input-guard.service
 
 # ---- Run first scan ---------------------------------------------------------
 log "Running initial discovery scan..."
-sudo -u "$ONRYO_USER" ONRYO_DB="$ONRYO_HOME/onryo.db" \
-  "$ONRYO_HOME/venv/bin/python" -m backend.scanner.scanner || log "WARN: Initial scan failed – will retry on boot"
+# `python -m backend...` resolves 'backend' from the CURRENT directory. The
+# installer is run from the repo checkout (often under someone's home, which the
+# 'onryo' user can't even enter), so run from the app root exactly like the
+# systemd unit does (WorkingDirectory=/opt/onryo), not from wherever we are.
+(cd "$ONRYO_HOME" && sudo -u "$ONRYO_USER" \
+    ONRYO_DB="$ONRYO_HOME/onryo.db" \
+    ONRYO_DIRS_CONFIG="$ETC_DIR/directories.json" \
+    "$ONRYO_HOME/venv/bin/python" -m backend.scanner.scanner) \
+  || log "WARN: Initial scan failed (see output above) - the scan service retries on boot"
 
 # ---- Minecraft stack prompt -------------------------------------------------
 if [[ $INSTALL_DOCKER -eq 1 ]]; then
