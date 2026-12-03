@@ -108,7 +108,7 @@ function renderAppSettings(settings) {
         <span class="toggle-slider"></span>
       </label>
       <small style="color:var(--text-muted); display:block; margin-top:0.25rem">
-        Grabs keyboard/mouse/touchpad when no display is connected.
+        Locks the physical keyboard/mouse/touchpad while no EXTERNAL display is connected (a laptop's built-in screen doesn't count). Plugging in an external display releases the lock.
       </small>
     </div>
     <div style="display:flex;gap:0.5rem">

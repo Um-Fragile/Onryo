@@ -13,11 +13,13 @@ async function renderServices() {
     <!-- Settings modal -->
     <div id="settings-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.7); z-index:100; align-items:center; justify-content:center;" onclick="closeSettings()">
       <div style="background:var(--card-bg);border:1px solid var(--border);border-radius:10px;padding:2rem;width:600px;max-width:95vw;max-height:80vh;overflow:auto;" onclick="event.stopPropagation()">
-        <h2 id="settings-title" style="margin-bottom:1rem">Settings</h2>
+        <h2 id="settings-title" style="margin-bottom:0.25rem">Settings</h2>
+        <div id="settings-path" style="font-size:0.75rem;color:var(--text-muted);margin-bottom:0.75rem;word-break:break-all"></div>
         <textarea class="form-input" id="settings-editor" style="min-height:300px;font-family:monospace;"></textarea>
         <div style="display:flex;gap:0.5rem;margin-top:1rem;justify-content:flex-end">
           <button class="btn btn-ghost" onclick="closeSettings()">Cancel</button>
-          <button class="btn btn-primary" onclick="saveSettings()">Save</button>
+          <button class="btn btn-ghost" onclick="saveSettings(false)">Save</button>
+          <button class="btn btn-primary" onclick="saveSettings(true)" title="Save, then restart the service so the new settings take effect">Save &amp; restart</button>
         </div>
       </div>
     </div>
@@ -33,8 +35,19 @@ async function renderServices() {
   await refreshServiceList();
 }
 
+let _svcPoll = null;
+
 async function refreshServiceList() {
-  const services = await fetch('/api/services').then(r => r.json());
+  // Live status: re-poll while the Services page is open.
+  if (!_svcPoll) {
+    _svcPoll = setInterval(() => {
+      if (document.getElementById('service-list') && !document.hidden) refreshServiceList();
+      else if (!document.getElementById('service-list')) { clearInterval(_svcPoll); _svcPoll = null; }
+    }, 5000);
+  }
+  const res = await fetch('/api/services');
+  if (!res.ok) { return; }
+  const services = await res.json();
   const byType = {};
   for (const s of services) {
     (byType[s.type] = byType[s.type] || []).push(s);
@@ -64,17 +77,32 @@ function serviceCard(s) {
       <span class="toggle-slider"></span>
     </label>
     ${s.settings_file ? `<button class="btn btn-ghost" onclick="openSettings(${s.id}, '${s.name}')">Settings</button>` : ''}
+    ${s.enabled ? `<button class="btn btn-ghost" title="Restart this service" onclick="restartSvc(${s.id})">Restart</button>` : ''}
     <button class="btn btn-ghost" onclick="openLog(${s.id}, '${s.name}')">Log</button>
   </div>`;
 }
 
+async function apiErr(res) {
+  let msg = await res.text();
+  try { msg = JSON.parse(msg).detail || msg; } catch {}
+  return msg;
+}
+
 async function toggleService(id, enabled) {
-  await fetch(`/api/services/${id}/toggle`, {
+  const res = await fetch(`/api/services/${id}/toggle`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({enabled}),
   });
+  if (!res.ok) alert(`Could not ${enabled ? 'enable' : 'disable'} the service: ` + await apiErr(res));
   await refreshServiceList();
+}
+
+async function restartSvc(id) {
+  const res = await fetch(`/api/services/${id}/restart`, {method: 'POST'});
+  if (!res.ok) { alert('Restart failed: ' + await apiErr(res)); return false; }
+  await refreshServiceList();
+  return true;
 }
 
 async function triggerScan() {
@@ -87,9 +115,13 @@ let _editingServiceId = null;
 
 async function openSettings(id, name) {
   _editingServiceId = id;
-  const data = await fetch(`/api/services/${id}/settings`).then(r => r.json());
+  const res = await fetch(`/api/services/${id}/settings`);
+  if (!res.ok) { alert('Could not load settings: ' + await apiErr(res)); return; }
+  const data = await res.json();
   document.getElementById('settings-title').textContent = `Settings – ${name}`;
   document.getElementById('settings-editor').value = data.raw || '';
+  const hint = document.getElementById('settings-path');
+  if (hint) hint.textContent = data.path ? data.path + (data.exists === false ? '  (does not exist yet - will be created on save)' : '') : '';
   document.getElementById('settings-modal').style.display = 'flex';
 }
 
@@ -98,16 +130,22 @@ function closeSettings() {
   _editingServiceId = null;
 }
 
-async function saveSettings() {
+async function saveSettings(restart) {
   if (!_editingServiceId) return;
+  const id = _editingServiceId;
   const content = document.getElementById('settings-editor').value;
-  const res = await fetch(`/api/services/${_editingServiceId}/settings`, {
+  const res = await fetch(`/api/services/${id}/settings`, {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({content}),
   });
-  if (res.ok) { closeSettings(); }
-  else { alert('Save failed: ' + await res.text()); }
+  if (!res.ok) { alert('Save failed: ' + await apiErr(res)); return; }
+  closeSettings();
+  if (restart) {
+    if (await restartSvc(id)) alert('Saved. The service was restarted with the new settings.');
+  } else {
+    alert('Saved. Restart the service (or use "Save & restart") for the changes to take effect.');
+  }
 }
 
 function openLog(id, name) {

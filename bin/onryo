@@ -200,6 +200,34 @@ def status():
         problems.append(f"web GUI not reachable on port {PORT}")
     print()
 
+    # ---- input lockout ----
+    print(c("Input lockout (keyboard/mouse/touchpad)", "1"))
+    try:
+        st = json.loads(pathlib.Path("/run/onryo-input-guard/state.json").read_text())
+    except Exception:
+        st = None
+    try:
+        cfg_en = json.loads((ETC / "input-lockout.json").read_text()).get("enabled", True)
+    except Exception:
+        cfg_en = True
+    if not cfg_en:
+        line(WARN, "disabled in config (Input Lockout switch is off)")
+    elif st is None:
+        line(WARN, "onryo-input-guard has not reported state (service not running yet?)")
+    else:
+        if st.get("display_connected"):
+            line(OK, "external display connected -> keyboard/mouse NOT locked (by design)")
+        elif st.get("locked"):
+            n = len(st.get("grabbed", []))
+            line(OK if n else BAD, f"LOCKED - {n} device(s) grabbed (no external display connected)")
+            for g in st.get("grabbed", []):
+                print("        " + g)
+            if not n:
+                problems.append("input lockout is engaged but no devices were grabbed")
+        else:
+            line(WARN, f"not locked ({st.get('note') or 'idle'})")
+    print()
+
     # ---- docker ----
     print(c("Docker", "1"))
     if not shutil.which("docker"):

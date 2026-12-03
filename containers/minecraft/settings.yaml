@@ -1,13 +1,14 @@
 # Minecraft server settings
-# Edit these values and click Save in the Onryo Settings editor.
-# Changes take effect after restarting the container from the Docker page.
+# Edit these values in the Onryo Services page (Settings), then choose
+# "Save & restart" - the server container is recreated with the new values.
+# Keep this file flat: one 'key: value' per line.
 
 eula: "TRUE"
-type: PAPER
-version: LATEST
-memory: 2G
-difficulty: normal
+type: PAPER            # PAPER, VANILLA, FABRIC, FORGE, ...
+version: LATEST        # or e.g. 1.21.4
+memory: 2G             # JVM heap, e.g. 2G or 4096M (container limit = this + 512M)
+difficulty: normal     # peaceful | easy | normal | hard
 max_players: 20
 motd: "Onryo Minecraft Server"
 seed: ""
-port: 25565
+port: 25565            # host port

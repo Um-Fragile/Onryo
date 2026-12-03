@@ -400,9 +400,11 @@ chown "$ONRYO_USER:$ONRYO_USER" "$ONRYO_HOME/onryo.db" 2>/dev/null || true
 
 # ---- Install systemd unit files ----------------------------------------------
 log "Installing systemd units..."
-for unit in "$REPO_DIR/systemd/"*; do
+for unit in "$REPO_DIR/systemd/"*.service "$REPO_DIR/systemd/"*.timer; do
   install -m 644 "$unit" "$SYSTEMD_DIR/"
 done
+# (99-onryo-input.rules is intentionally NOT installed: the guard polls DRM state
+#  itself, and the rule's SIGUSR1 nudge is unnecessary.)
 
 # Cap the boot-time "wait for network" at 60 s. Without a cap, a missing link
 # or an unmanaged/unplugged NIC can stall boot (network-online.target) for a

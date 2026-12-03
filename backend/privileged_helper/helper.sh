@@ -44,6 +44,13 @@ case "$ACTION" in
     systemctl stop "$UNIT"
     ;;
 
+  restart)
+    UNIT="$1"
+    [[ "$UNIT" == onryo-svc-* ]] || { log "DENIED: restart $UNIT"; exit 1; }
+    log "restart $UNIT"
+    systemctl restart "$UNIT"
+    ;;
+
   write-unit)
     SRC="$1"
     DST="$2"

@@ -25,7 +25,7 @@ from db.database import get_db, log_event, init_db
 from scanner.scanner import run_scan
 from service_manager.service_manager import (
     enable_service, disable_service, start_service, stop_service,
-    service_status, write_unit,
+    service_status, write_unit, restart_service,
 )
 from network_manager.network_manager import (
     list_adapters, set_role, bridge_add, bridge_remove,
@@ -98,13 +98,31 @@ async def startup():
 # Services
 # ---------------------------------------------------------------------------
 
+def _live_status(svc: dict) -> str:
+    try:
+        return service_status(svc["name"], svc.get("path"), svc.get("type"))
+    except Exception:
+        return svc.get("status") or "unknown"
+
+
 @app.get("/api/services")
 def get_services():
+    """Services with their LIVE status (systemd unit state, or the containers'
+    state for Docker services) -- not the stale value cached at scan time."""
     with get_db() as db:
         rows = db.execute(
             "SELECT * FROM services ORDER BY type, name"
         ).fetchall()
-        return [dict(r) for r in rows]
+        out = []
+        for r in rows:
+            svc = dict(r)
+            if svc["status"] != "missing":
+                live = _live_status(svc)
+                if live != svc["status"]:
+                    db.execute("UPDATE services SET status=? WHERE id=?", (live, svc["id"]))
+                    svc["status"] = live
+            out.append(svc)
+        return out
 
 
 @app.get("/api/services/{service_id}")
@@ -127,24 +145,52 @@ def toggle_service(service_id: int, body: ToggleRequest):
         if not row:
             raise HTTPException(404, "Service not found")
         svc = dict(row)
+
+    # Do the privileged work FIRST and only record the new state if it worked;
+    # previously the DB flipped to enabled even when systemd refused, leaving the
+    # toggle and reality out of step with no error shown.
+    try:
+        if body.enabled:
+            write_unit(svc["name"], svc["path"], svc["entrypoint"], svc["log_location"], svc["type"])
+            enable_service(svc["name"])
+        else:
+            disable_service(svc["name"])
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc))
+
+    with get_db() as db:
         db.execute("UPDATE services SET enabled=? WHERE id=?", (int(body.enabled), service_id))
         log_event("start" if body.enabled else "stop", svc["name"], service_id, db=db)
+    return {"ok": True, "status": _live_status(svc)}
 
-    if body.enabled:
-        write_unit(svc["name"], svc["path"], svc["entrypoint"], svc["log_location"])
-        enable_service(svc["name"])
-    else:
-        disable_service(svc["name"])
-    return {"ok": True}
+
+@app.post("/api/services/{service_id}/restart")
+def restart_service_endpoint(service_id: int):
+    """Restart a service (re-writes its unit first). For the Minecraft stack this
+    re-reads settings.yaml and recreates the container with the new values."""
+    with get_db() as db:
+        row = db.execute("SELECT * FROM services WHERE id=?", (service_id,)).fetchone()
+        if not row:
+            raise HTTPException(404, "Service not found")
+        svc = dict(row)
+    if not svc["enabled"]:
+        raise HTTPException(409, "Service is disabled - enable it first")
+    try:
+        write_unit(svc["name"], svc["path"], svc["entrypoint"], svc["log_location"], svc["type"])
+        restart_service(svc["name"])
+    except RuntimeError as exc:
+        raise HTTPException(500, str(exc))
+    log_event("start", f"Restarted {svc['name']}", service_id)
+    return {"ok": True, "status": _live_status(svc)}
 
 
 @app.get("/api/services/{service_id}/status")
 def get_service_status(service_id: int):
     with get_db() as db:
-        row = db.execute("SELECT name FROM services WHERE id=?", (service_id,)).fetchone()
+        row = db.execute("SELECT name, path, type FROM services WHERE id=?", (service_id,)).fetchone()
         if not row:
             raise HTTPException(404)
-        status = service_status(row["name"])
+        status = service_status(row["name"], row["path"], row["type"])
         db.execute("UPDATE services SET status=? WHERE id=?", (status, service_id))
         return {"status": status}
 
@@ -153,16 +199,36 @@ def get_service_status(service_id: int):
 # Settings editor
 # ---------------------------------------------------------------------------
 
+def _settings_path(row) -> Path | None:
+    """Absolute settings file of a service. info.json gives a path RELATIVE to
+    the service directory ('settings.yaml'); resolving it against the process
+    CWD (as was done before) pointed at /opt/onryo/settings.yaml, so the editor
+    showed nothing and Save wrote the wrong file. Must stay inside the service dir."""
+    sf = (row["settings_file"] or "").strip()
+    if not sf:
+        return None
+    base = Path(row["path"]).resolve()
+    p = (base / sf).resolve() if not Path(sf).is_absolute() else Path(sf).resolve()
+    try:
+        p.relative_to(base)
+    except ValueError:
+        raise HTTPException(400, "settings_file must be inside the service directory")
+    return p
+
+
 @app.get("/api/services/{service_id}/settings")
 def get_settings(service_id: int):
     with get_db() as db:
-        row = db.execute("SELECT settings_file FROM services WHERE id=?", (service_id,)).fetchone()
-        if not row or not row["settings_file"]:
-            return {"raw": "", "format": "unknown"}
-        sf = Path(row["settings_file"])
-        if not sf.exists():
-            return {"raw": "", "format": sf.suffix.lstrip(".") or "unknown"}
-        return {"raw": sf.read_text(), "format": sf.suffix.lstrip(".") or "text"}
+        row = db.execute("SELECT path, settings_file FROM services WHERE id=?", (service_id,)).fetchone()
+    if not row:
+        raise HTTPException(404, "Service not found")
+    sf = _settings_path(row)
+    if sf is None:
+        return {"raw": "", "format": "unknown"}
+    fmt = sf.suffix.lstrip(".") or "text"
+    if not sf.exists():
+        return {"raw": "", "format": fmt, "path": str(sf), "exists": False}
+    return {"raw": sf.read_text(), "format": fmt, "path": str(sf), "exists": True}
 
 
 class SettingsSaveRequest(BaseModel):
@@ -172,21 +238,30 @@ class SettingsSaveRequest(BaseModel):
 @app.post("/api/services/{service_id}/settings")
 def save_settings(service_id: int, body: SettingsSaveRequest):
     with get_db() as db:
-        row = db.execute("SELECT settings_file, name FROM services WHERE id=?", (service_id,)).fetchone()
-        if not row or not row["settings_file"]:
-            raise HTTPException(400, "No settings file defined for this service")
-        sf = Path(row["settings_file"])
-        # Backup
-        backup = sf.with_suffix(sf.suffix + ".bak")
+        row = db.execute("SELECT path, settings_file, name FROM services WHERE id=?", (service_id,)).fetchone()
+    if not row or not row["settings_file"]:
+        raise HTTPException(400, "No settings file defined for this service")
+    sf = _settings_path(row)
+    # Refuse content that would break the service on its next (re)start.
+    try:
+        if sf.suffix.lower() in (".yaml", ".yml"):
+            import yaml
+            yaml.safe_load(body.content)
+        elif sf.suffix.lower() == ".json":
+            json.loads(body.content)
+    except Exception as exc:
+        raise HTTPException(400, f"Invalid {sf.suffix.lstrip('.').upper()}: {exc}")
+    backup = sf.with_suffix(sf.suffix + ".bak")
+    try:
         if sf.exists():
-            sf.rename(backup)
-        try:
-            sf.write_text(body.content)
-        except Exception as exc:
-            if backup.exists():
-                backup.rename(sf)
-            raise HTTPException(500, f"Failed to write settings: {exc}")
-        return {"ok": True}
+            sf.replace(backup)
+        sf.write_text(body.content)
+    except Exception as exc:
+        if backup.exists() and not sf.exists():
+            backup.replace(sf)
+        raise HTTPException(500, f"Failed to write {sf}: {exc}")
+    log_event("settings", f"Saved settings for {row['name']}", service_id)
+    return {"ok": True, "path": str(sf)}
 
 
 # ---------------------------------------------------------------------------
@@ -489,11 +564,51 @@ def _is_secret_setting(key: str) -> bool:
             or k.endswith("_hash") or "secret" in k or "password" in k or "token" in k)
 
 
+_LOCKOUT_CFG = Path(os.environ.get("ONRYO_LOCKOUT_CONFIG", "/etc/onryo/input-lockout.json"))
+
+
+def _read_lockout_config() -> dict:
+    try:
+        return json.loads(_LOCKOUT_CFG.read_text())
+    except Exception:
+        return {"enabled": True, "grace_period_seconds": 5}
+
+
+def _write_lockout_config(enabled: bool) -> None:
+    """The Input Lockout switch in the GUI used to be saved only to the app_settings
+    table, which the input-guard daemon never reads (it reads this JSON file), so
+    the switch did nothing. Write the file the daemon watches (it re-reads it
+    every couple of seconds, no restart needed)."""
+    cfg = _read_lockout_config()
+    cfg["enabled"] = bool(enabled)
+    try:
+        tmp = _LOCKOUT_CFG.with_name(_LOCKOUT_CFG.name + ".tmp")
+        tmp.write_text(json.dumps(cfg, indent=2))
+        tmp.replace(_LOCKOUT_CFG)
+    except OSError as exc:
+        raise HTTPException(500, f"Could not write {_LOCKOUT_CFG}: {exc}")
+
+
 @app.get("/api/system/settings")
 def system_settings():
     with get_db() as db:
         rows = db.execute("SELECT key, value FROM app_settings").fetchall()
-        return {r["key"]: r["value"] for r in rows if not _is_secret_setting(r["key"])}
+        out = {r["key"]: r["value"] for r in rows if not _is_secret_setting(r["key"])}
+    # The lockout config FILE is the source of truth for the toggle.
+    out["input_lockout"] = "1" if _read_lockout_config().get("enabled", True) else "0"
+    return out
+
+
+@app.get("/api/system/input-lockout")
+def input_lockout_state():
+    """Config + live state of the input guard (written by the daemon)."""
+    state = {}
+    try:
+        state = json.loads(Path(os.environ.get(
+            "ONRYO_LOCKOUT_STATE", "/run/onryo-input-guard/state.json")).read_text())
+    except Exception:
+        pass
+    return {"config": _read_lockout_config(), "state": state}
 
 
 class SystemSettingRequest(BaseModel):
@@ -511,6 +626,8 @@ def update_system_setting(key: str, body: SystemSettingRequest):
             "INSERT INTO app_settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
             (key, body.value),
         )
+    if key == "input_lockout":
+        _write_lockout_config(body.value in ("1", "true", "yes", "on"))
     return {"ok": True}
 
 
