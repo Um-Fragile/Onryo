@@ -1,6 +1,7 @@
 [Unit]
 Description=Onryo Network Manager – bridge, AP, and client connections
 After=NetworkManager.service
+Wants=NetworkManager.service
 Before=onryo-core.service
 
 [Service]
@@ -9,6 +10,8 @@ RemainAfterExit=yes
 User=root
 WorkingDirectory=/opt/onryo
 ExecStart=/opt/onryo/backend/network_manager/netmgr-boot.sh
+ExecStop=/opt/onryo/backend/network_manager/netmgr-boot.sh stop
+TimeoutStartSec=300
 StandardOutput=append:/var/log/onryo/netmgr.log
 StandardError=append:/var/log/onryo/netmgr.log
 

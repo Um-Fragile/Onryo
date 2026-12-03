@@ -89,6 +89,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
   python3 python3-venv python3-pip \
   sqlite3 \
   hostapd dnsmasq \
+  iw rfkill wpasupplicant \
   network-manager \
   udev \
   iproute2 iputils-ping \
@@ -332,11 +333,15 @@ cat > "$ETC_DIR/directories.json" <<EOF
 EOF
 
 # wifi-networks.json
+if [[ -n "$WIFI_SSID" ]]; then
 cat > "$ETC_DIR/wifi-networks.json" <<EOF
 [
   {"ssid": "$WIFI_SSID", "psk": "$WIFI_PSK", "priority": 10, "enabled": true}
 ]
 EOF
+else
+  echo "[]" > "$ETC_DIR/wifi-networks.json"   # no SSID given: add one later from the web GUI
+fi
 
 # ap-config.json
 cat > "$ETC_DIR/ap-config.json" <<EOF
@@ -411,6 +416,15 @@ for unit in "$SYSTEMD_DIR"/onryo-*.{service,timer}; do
   sed -i "s|/opt/onryo|$ONRYO_HOME|g" "$unit" 2>/dev/null || true
 done
 
+# The AP runs from dedicated onryo-hostapd / onryo-dnsmasq units with their own
+# configs. Turn the distro hostapd/dnsmasq services off so they can't grab the
+# radio or port 53 (Ubuntu ships hostapd masked and dnsmasq enabled).
+systemctl disable --now hostapd.service dnsmasq.service 2>/dev/null || true
+systemctl mask hostapd.service 2>/dev/null || true
+
+# `onryo` command (status / start / stop / restart)
+install -m 755 "$REPO_DIR/bin/onryo" /usr/local/bin/onryo
+
 systemctl daemon-reload
 
 # Enable (but don't start yet – let boot ordering handle it)
@@ -463,5 +477,5 @@ if [[ $INSTALL_MEGACMD -eq 0 ]]; then
   echo "  MEGAcmd was NOT installed. Install it anytime from System > Optional Components in the web GUI."
 fi
 echo ""
-echo "  Start Onryo now: systemctl start onryo-core"
+echo "  Start Onryo now: sudo onryo -start      (check with: onryo -status)"
 echo ""

@@ -3,7 +3,7 @@ Description=Onryo Core – API server and web GUI
 Documentation=file:///opt/onryo/docs/
 After=network-online.target docker.service onryo-scan.service onryo-netmgr.service
 Wants=network-online.target
-Wants=onryo-scan.service
+Wants=onryo-scan.service onryo-netmgr.service
 
 [Service]
 Type=simple

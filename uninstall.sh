@@ -55,6 +55,9 @@ systemctl disable onryo-netmgr.service  2>/dev/null || true
 systemctl disable onryo-scan.timer      2>/dev/null || true
 systemctl disable onryo-scan.service    2>/dev/null || true
 systemctl disable onryo-input-guard.service 2>/dev/null || true
+rm -f /usr/local/bin/onryo
+systemctl stop onryo-hostapd.service onryo-dnsmasq.service 2>/dev/null || true
+systemctl unmask hostapd.service 2>/dev/null || true
 rm -rf /etc/systemd/system/NetworkManager-wait-online.service.d/onryo-timeout.conf /etc/systemd/system/systemd-networkd-wait-online.service.d/onryo-timeout.conf
 
 # ---- Step 3: Docker containers and volumes ----------------------------------

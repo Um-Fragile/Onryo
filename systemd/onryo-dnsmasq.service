@@ -1,0 +1,15 @@
+[Unit]
+Description=Onryo access point DHCP/DNS (dnsmasq)
+Documentation=man:dnsmasq(8)
+After=onryo-hostapd.service
+PartOf=onryo-netmgr.service
+
+[Service]
+Type=simple
+# Own config file + bind-interfaces on the AP address only, so it never
+# fights the distro dnsmasq or systemd-resolved (127.0.0.53:53) for port 53.
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/onryo/dnsmasq-ap.conf --pid-file=/run/onryo-dnsmasq.pid
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal

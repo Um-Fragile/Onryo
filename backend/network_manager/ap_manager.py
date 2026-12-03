@@ -26,8 +26,28 @@ from typing import Any
 logger = logging.getLogger("onryo.ap_manager")
 
 _ETC            = Path(os.environ.get("ONRYO_ETC", "/etc/onryo"))
-_HOSTAPD_CONF   = Path("/etc/hostapd/onryo-ap.conf")
-_DNSMASQ_CONF   = Path("/etc/dnsmasq.d/onryo-ap.conf")
+# The AP configs live in /etc/onryo (owned by the onryo service user) so both
+# root (onryo-netmgr at boot) and the unprivileged API can (re)write them. They
+# are consumed by the dedicated onryo-hostapd / onryo-dnsmasq units, NOT the
+# distro hostapd/dnsmasq services (on Ubuntu hostapd.service is masked and has
+# no config path, and dnsmasq collides with systemd-resolved on port 53).
+_HOSTAPD_CONF   = Path(os.environ.get("ONRYO_HOSTAPD_CONF", str(_ETC / "hostapd-ap.conf")))
+_DNSMASQ_CONF   = Path(os.environ.get("ONRYO_DNSMASQ_CONF", str(_ETC / "dnsmasq-ap.conf")))
+
+
+def _write_private(path: Path, text: str) -> None:
+    """Atomically write *path* (mode 0640). If running as root, hand the file
+    to the owner of its directory so the unprivileged API can replace it later
+    (the configs contain the AP passphrase, so never world-readable)."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o640)
+    with os.fdopen(fd, "w") as fh:
+        fh.write(text)
+    if os.geteuid() == 0:
+        st = path.parent.stat()
+        os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, path)
 
 # ---------------------------------------------------------------------------
 # Channel tables
@@ -205,7 +225,10 @@ def render_dnsmasq_conf(
 ) -> str:
     return (
         f"interface={iface}\n"
+        f"except-interface=lo\n"
         f"bind-interfaces\n"
+        f"no-resolv\n"
+        f"dhcp-leasefile=/var/lib/misc/dnsmasq.leases\n"
         f"server={dns_server}\n"
         f"domain-needed\n"
         f"bogus-priv\n"
@@ -405,8 +428,7 @@ class APManager:
         }
 
     def save_config(self, cfg: dict) -> None:
-        _ETC.mkdir(parents=True, exist_ok=True)
-        (_ETC / "ap-config.json").write_text(json.dumps(cfg, indent=2))
+        _write_private(_ETC / "ap-config.json", json.dumps(cfg, indent=2))
 
     # ---- lifecycle ---------------------------------------------------------
 
@@ -533,8 +555,7 @@ def write_configs(iface: str, cfg: dict) -> None:
     hostapd_conf = render_hostapd_conf(
         iface, ssid, password, channel, band, width, ieee80211ac, bridge, country
     )
-    _HOSTAPD_CONF.parent.mkdir(parents=True, exist_ok=True)
-    _HOSTAPD_CONF.write_text(hostapd_conf)
+    _write_private(_HOSTAPD_CONF, hostapd_conf)
 
     dnsmasq_conf = render_dnsmasq_conf(
         iface      = iface,
@@ -542,5 +563,4 @@ def write_configs(iface: str, cfg: dict) -> None:
         dhcp_start = cfg.get("dhcp_start", "192.168.42.10"),
         dhcp_end   = cfg.get("dhcp_end",   "192.168.42.100"),
     )
-    _DNSMASQ_CONF.parent.mkdir(parents=True, exist_ok=True)
-    _DNSMASQ_CONF.write_text(dnsmasq_conf)
+    _write_private(_DNSMASQ_CONF, dnsmasq_conf)

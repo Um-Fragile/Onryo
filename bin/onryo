@@ -1,0 +1,375 @@
+#!/usr/bin/env python3
+"""onryo - command-line control for the Onryo services (stdlib only).
+
+  onryo -status    show service, web GUI, network, uplink and AP state
+  onryo -start     start everything (network setup, scanner, core, input
+                   guard, enabled plugin services)
+  onryo -stop      stop everything, including the AP daemons
+  onryo -restart   -stop, then -start
+
+'--status' / 'status' (and the same for start/stop/restart) also work.
+start/stop/restart need root and re-run themselves through sudo.
+Exit status of -status: 0 = everything expected is up, 1 = problem found.
+"""
+import json
+import os
+import pathlib
+import re
+import shutil
+import socket
+import subprocess
+import sys
+
+ETC = pathlib.Path(os.environ.get("ONRYO_ETC", "/etc/onryo"))
+LOG_DIR = pathlib.Path("/var/log/onryo")
+PORT = int(os.environ.get("ONRYO_PORT", "8080"))
+
+# (unit, what it is, kind)  kind: daemon = must stay active,
+# oneshot = RemainAfterExit/one-shot, success is enough, timer = must be active
+CORE_UNITS = [
+    ("onryo-netmgr.service",      "network setup (adapters, uplink, AP)", "oneshot"),
+    ("onryo-scan.timer",          "plugin rescan timer",                  "timer"),
+    ("onryo-scan.service",        "plugin discovery scan",                "oneshot"),
+    ("onryo-core.service",        "API server + web GUI",                 "daemon"),
+    ("onryo-input-guard.service", "input lockout guard",                  "daemon"),
+]
+AP_UNITS = [
+    ("onryo-hostapd.service", "access point (hostapd)", "daemon"),
+    ("onryo-dnsmasq.service", "AP DHCP/DNS (dnsmasq)",  "daemon"),
+]
+
+USE_COLOR = sys.stdout.isatty()
+
+
+def c(txt, code):
+    return f"\033[{code}m{txt}\033[0m" if USE_COLOR else txt
+
+
+OK, BAD, WARN = c("OK  ", "32"), c("FAIL", "31"), c("WARN", "33")
+
+
+def run(*cmd, timeout=15):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout.strip(), r.stderr.strip()
+    except FileNotFoundError:
+        return 127, "", f"{cmd[0]}: not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", "timed out"
+
+
+# --------------------------------------------------------------------------
+# units
+# --------------------------------------------------------------------------
+def unit_info(unit):
+    rc, out, _ = run("systemctl", "show", unit, "-p",
+                     "LoadState,ActiveState,SubState,UnitFileState,Result,Type")
+    info = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    return info
+
+
+def svc_units():
+    rc, out, _ = run("systemctl", "list-unit-files", "onryo-svc-*.service",
+                     "--no-legend", "--plain")
+    units = [ln.split()[0] for ln in out.splitlines() if ln.strip()]
+    return units
+
+
+def enabled_svc_units():
+    return [u for u in svc_units() if unit_info(u).get("UnitFileState") == "enabled"]
+
+
+# --------------------------------------------------------------------------
+# status
+# --------------------------------------------------------------------------
+def adapters():
+    """[(mac, role, iface or None)] from network-roles.json."""
+    try:
+        roles = json.loads((ETC / "network-roles.json").read_text())
+    except Exception:
+        return []
+    by_mac = {}
+    for p in pathlib.Path("/sys/class/net").iterdir():
+        try:
+            by_mac[(p / "address").read_text().strip().lower()] = p.name
+        except Exception:
+            pass
+    out = []
+    for mac, role in roles.items():
+        if isinstance(role, str) and re.fullmatch(r"([0-9a-fA-F]{2}:){5}[0-9a-fA-F]{2}", mac):
+            out.append((mac.lower(), role, by_mac.get(mac.lower())))
+    return out
+
+
+def iface_state(iface):
+    base = pathlib.Path("/sys/class/net") / iface
+    try:
+        oper = (base / "operstate").read_text().strip()
+    except Exception:
+        oper = "?"
+    _, out, _ = run("ip", "-4", "-o", "addr", "show", "dev", iface)
+    ips = re.findall(r"inet (\S+)", out)
+    wireless = (base / "wireless").exists() or (base / "phy80211").exists()
+    return oper, ips, wireless
+
+
+def iw_info(iface):
+    _, out, _ = run("iw", "dev", iface, "info")
+    d = {}
+    m = re.search(r"type (\S+)", out)
+    d["type"] = m.group(1) if m else "?"
+    m = re.search(r"ssid (.+)", out)
+    d["ssid"] = m.group(1).strip() if m else ""
+    m = re.search(r"channel (\d+)", out)
+    d["channel"] = m.group(1) if m else ""
+    return d
+
+
+def iw_link_ssid(iface):
+    _, out, _ = run("iw", "dev", iface, "link")
+    m = re.search(r"SSID: (.+)", out)
+    return m.group(1).strip() if m else ""
+
+
+def tail_issues(path, n=5):
+    try:
+        lines = path.read_text(errors="replace").splitlines()[-400:]
+    except Exception:
+        return []
+    bad = [ln for ln in lines if re.search(r"ERROR|WARN|failed|Could not", ln)]
+    return bad[-n:]
+
+
+def status():
+    problems = []
+    line = lambda tag, txt: print(f"  [{tag}] {txt}")
+
+    print(c("Onryo status", "1"))
+    print()
+
+    # ---- services ----
+    print(c("Services", "1"))
+    rows = [(u, d, k) for u, d, k in CORE_UNITS]
+    for u, d, k in rows:
+        i = unit_info(u)
+        if i.get("LoadState") != "loaded":
+            line(BAD, f"{u:<28} not installed/found  ({d})")
+            problems.append(f"{u} is not installed")
+            continue
+        active, sub, ufs = i.get("ActiveState"), i.get("SubState"), i.get("UnitFileState")
+        if k == "oneshot":
+            good = active == "active" or (active == "inactive" and i.get("Result") == "success")
+        else:
+            good = active == "active"
+        if u == "onryo-input-guard.service" and not good:
+            # input guard is intentionally disabled when lockout is off
+            try:
+                if not json.loads((ETC / "input-lockout.json").read_text()).get("enabled", True):
+                    line(WARN, f"{u:<28} {active}/{sub} (input lockout disabled in config)")
+                    continue
+            except Exception:
+                pass
+        line(OK if good else BAD, f"{u:<28} {active}/{sub}  enabled={ufs}  - {d}")
+        if not good:
+            problems.append(f"{u} is {active}/{sub}" + (f" (result={i.get('Result')})" if i.get("Result") not in (None, "success") else ""))
+
+    svcs = svc_units()
+    if svcs:
+        for u in svcs:
+            i = unit_info(u)
+            enabled = i.get("UnitFileState") == "enabled"
+            active = i.get("ActiveState")
+            tag = OK if active == "active" else (BAD if enabled else WARN)
+            line(tag, f"{u:<28} {active}/{i.get('SubState')}  enabled={i.get('UnitFileState')}")
+            if enabled and active != "active":
+                problems.append(f"{u} is enabled but {active}")
+    print()
+
+    # ---- web gui ----
+    print(c("Web GUI / API", "1"))
+    try:
+        with socket.create_connection(("127.0.0.1", PORT), timeout=3) as s:
+            s.sendall(b"GET / HTTP/1.0\r\nHost: localhost\r\n\r\n")
+            first = s.recv(64).split(b"\r\n")[0].decode(errors="replace")
+        ips = []
+        _, out, _ = run("hostname", "-I")
+        ips = out.split()
+        line(OK, f"listening on :{PORT}  ({first})  -> http://{ips[0] if ips else 'localhost'}:{PORT}")
+    except Exception as exc:
+        line(BAD, f"nothing answering on 127.0.0.1:{PORT} ({exc})")
+        problems.append(f"web GUI not reachable on port {PORT}")
+    print()
+
+    # ---- network ----
+    ad = adapters()
+    print(c("Network adapters", "1"))
+    if not ad:
+        line(WARN, f"no adapter roles in {ETC}/network-roles.json")
+    ap_iface = uplink = None
+    for mac, role, iface in ad:
+        if role == "unassigned":
+            continue
+        if not iface:
+            line(BAD, f"{role:<8} {mac}  adapter not present (unplugged / driver missing?)")
+            if role in ("ap", "uplink"):
+                problems.append(f"{role} adapter {mac} is not present")
+            continue
+        oper, ips, wireless = iface_state(iface)
+        extra = ""
+        if wireless:
+            info = iw_info(iface)
+            extra = f" mode={info['type']}"
+            if info["type"] == "managed":
+                ssid = iw_link_ssid(iface)
+                extra += f" ssid={ssid or '(not connected)'}"
+            elif info["ssid"]:
+                extra += f" ssid={info['ssid']} ch={info['channel']}"
+        line(OK, f"{role:<8} {iface:<10} {mac}  state={oper} ip={','.join(ips) or '-'}{extra}")
+        if role == "ap":
+            ap_iface = iface
+        if role in ("uplink", "client"):
+            if role == "uplink":
+                uplink = iface
+    print()
+
+    # ---- uplink ----
+    print(c("Uplink", "1"))
+    if not any(r == "uplink" for _, r, _ in ad):
+        line(WARN, "no adapter has the 'uplink' role")
+    elif uplink:
+        _, route, _ = run("ip", "route", "show", "default", "dev", uplink)
+        _, ips, wireless = iface_state(uplink)
+        ssid = iw_link_ssid(uplink) if wireless else ""
+        if route and ips:
+            line(OK, f"{uplink}: {', '.join(ips)}" + (f" ssid={ssid}" if ssid else "") + f"  default route: {route.split()[2] if len(route.split()) > 2 else 'yes'}")
+            rc, _, _ = run("ping", "-c", "1", "-W", "3", "1.1.1.1", timeout=6)
+            line(OK if rc == 0 else WARN, "internet (ping 1.1.1.1) " + ("reachable" if rc == 0 else "NOT reachable"))
+        else:
+            line(BAD, f"{uplink}: not connected (no IP / default route)" + (f"; wifi ssid={ssid}" if ssid else ""))
+            problems.append(f"uplink {uplink} is not connected")
+        if shutil.which("nmcli"):
+            _, nm, _ = run("nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device")
+            for ln in nm.splitlines():
+                if ln.startswith(uplink + ":"):
+                    line(OK, f"NetworkManager: {ln}")
+    print()
+
+    # ---- access point ----
+    print(c("Access point (management AP)", "1"))
+    if not ap_iface:
+        line(WARN, "no adapter has the 'ap' role (or it is not present)")
+    else:
+        try:
+            cfg = json.loads((ETC / "ap-config.json").read_text())
+        except Exception:
+            cfg = {}
+        for u, d, _ in AP_UNITS:
+            i = unit_info(u)
+            good = i.get("ActiveState") == "active"
+            line(OK if good else BAD, f"{u:<24} {i.get('ActiveState')}/{i.get('SubState')}  - {d}")
+            if not good:
+                problems.append(f"{u} is {i.get('ActiveState')}")
+        info = iw_info(ap_iface)
+        beaconing = info["type"] == "AP"
+        line(OK if beaconing else BAD,
+             f"{ap_iface}: mode={info['type']} ssid={info['ssid'] or '-'} channel={info['channel'] or '-'}"
+             f"  (configured ssid: {cfg.get('ssid', '?')})")
+        if not beaconing:
+            problems.append(f"AP interface {ap_iface} is not in AP mode (not broadcasting)")
+        _, sta, _ = run("iw", "dev", ap_iface, "station", "dump")
+        line(OK, f"connected clients: {len(re.findall(r'^Station ', sta, re.M))}")
+    print()
+
+    # ---- recent network-setup problems ----
+    issues = tail_issues(LOG_DIR / "netmgr.log")
+    if issues:
+        print(c("Recent netmgr.log warnings/errors", "1"))
+        for ln in issues:
+            print("   ", ln)
+        print()
+
+    if problems:
+        print(c(f"{len(problems)} problem(s):", "31;1"))
+        for p in problems:
+            print("  -", p)
+        print()
+        print("Details: journalctl -u onryo-netmgr -u onryo-hostapd -u onryo-core -b --no-pager | tail -80")
+        print(f"         tail -50 {LOG_DIR}/netmgr.log {LOG_DIR}/helper.log")
+        return 1
+    print(c("All expected components are up.", "32;1"))
+    return 0
+
+
+# --------------------------------------------------------------------------
+# start / stop
+# --------------------------------------------------------------------------
+def need_root():
+    if os.geteuid() != 0:
+        os.execvp("sudo", ["sudo", "-E", sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
+
+
+def systemctl(verb, *units, timeout=600):
+    rc, out, err = run("systemctl", verb, *units, timeout=timeout)
+    return rc, (err or out)
+
+
+def start():
+    need_root()
+    print("Starting Onryo (network setup can take up to a minute)...")
+    failed = 0
+    run("systemctl", "reset-failed", "onryo-*", timeout=15)
+    order = ["onryo-netmgr.service", "onryo-scan.timer", "onryo-scan.service",
+             "onryo-core.service", "onryo-input-guard.service"] + enabled_svc_units()
+    for u in order:
+        rc, msg = systemctl("start", u)
+        print(f"  [{OK if rc == 0 else BAD}] start {u}" + (f"  - {msg}" if rc else ""))
+        failed += rc != 0
+    print()
+    print("Run 'onryo -status' for the full picture.")
+    return 1 if failed else 0
+
+
+def stop():
+    need_root()
+    print("Stopping Onryo...")
+    order = list(reversed(enabled_svc_units() + [u for u in svc_units() if u not in enabled_svc_units()]))
+    order += ["onryo-input-guard.service", "onryo-core.service", "onryo-scan.timer",
+              "onryo-scan.service", "onryo-netmgr.service",
+              "onryo-dnsmasq.service", "onryo-hostapd.service"]
+    failed = 0
+    for u in order:
+        i = unit_info(u)
+        if i.get("LoadState") != "loaded" or i.get("ActiveState") in ("inactive", "failed"):
+            continue
+        rc, msg = systemctl("stop", u)
+        print(f"  [{OK if rc == 0 else BAD}] stop {u}" + (f"  - {msg}" if rc else ""))
+        failed += rc != 0
+    print()
+    left = [u for u in [x[0] for x in CORE_UNITS + AP_UNITS] + svc_units()
+            if unit_info(u).get("ActiveState") == "active"
+            and not (unit_info(u).get("Type") == "oneshot")]
+    if left:
+        print("Still active:", ", ".join(left))
+        return 1
+    print("All Onryo services stopped. (They return at next boot unless you "
+          "disable them; use 'onryo -start' to bring them back.)")
+    return 1 if failed else 0
+
+
+def main():
+    cmd = (sys.argv[1] if len(sys.argv) > 1 else "").lstrip("-").lower()
+    if cmd in ("status", "s"):
+        return status()
+    if cmd == "start":
+        return start()
+    if cmd == "stop":
+        return stop()
+    if cmd == "restart":
+        rc = stop()
+        return start() or rc
+    print(__doc__)
+    return 0 if cmd in ("h", "help", "") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

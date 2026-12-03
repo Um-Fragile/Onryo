@@ -1,0 +1,16 @@
+[Unit]
+Description=Onryo access point (hostapd)
+Documentation=man:hostapd(8)
+After=onryo-netmgr.service
+PartOf=onryo-netmgr.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/hostapd /etc/onryo/hostapd-ap.conf
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+# Started/stopped on demand by onryo-netmgr / the privileged helper / the
+# onryo CLI, so there is deliberately no [Install] section.

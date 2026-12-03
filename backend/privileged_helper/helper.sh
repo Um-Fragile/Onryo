@@ -87,6 +87,11 @@ case "$ACTION" in
     ADDR="$2"   # e.g. 192.168.42.1/24
     [[ "$IFACE" =~ ^[a-zA-Z0-9_]+$ ]] || { log "DENIED: bad iface $IFACE"; exit 1; }
     log "ap-setup $IFACE $ADDR"
+    # hostapd needs the radio unblocked and the iface away from NetworkManager /
+    # wpa_supplicant, otherwise it fails with "Could not configure driver mode".
+    rfkill unblock wifi 2>/dev/null || true
+    nmcli device set "$IFACE" managed no 2>/dev/null || true
+    ip link set "$IFACE" down 2>/dev/null || true
     ip addr flush dev "$IFACE"
     ip addr add "$ADDR" dev "$IFACE"
     ip link set "$IFACE" up
@@ -97,8 +102,7 @@ case "$ACTION" in
     IFACE="$1"
     [[ "$IFACE" =~ ^[a-zA-Z0-9_]+$ ]] || { log "DENIED: bad iface $IFACE"; exit 1; }
     log "ap-teardown $IFACE"
-    systemctl stop hostapd  2>/dev/null || true
-    systemctl stop dnsmasq  2>/dev/null || true
+    systemctl stop onryo-hostapd onryo-dnsmasq 2>/dev/null || true
     ip addr flush dev "$IFACE" 2>/dev/null || true
     ;;
 
@@ -106,9 +110,20 @@ case "$ACTION" in
     # ap-start-daemons
     # (Re)start hostapd and dnsmasq after ap-setup has configured the iface.
     log "ap-start-daemons"
-    systemctl restart hostapd
-    systemctl restart dnsmasq
+    systemctl reset-failed onryo-hostapd onryo-dnsmasq 2>/dev/null || true
+    systemctl restart onryo-hostapd
+    systemctl restart onryo-dnsmasq
     echo 1 > /proc/sys/net/ipv4/ip_forward
+    # Type=simple units report "started" even if hostapd dies a moment later;
+    # verify, and surface the real reason instead of a silent "AP missing".
+    sleep 2
+    for U in onryo-hostapd onryo-dnsmasq; do
+      if ! systemctl is-active --quiet "$U"; then
+        log "$U failed to stay running:"
+        journalctl -u "$U" -n 8 --no-pager 2>&1 | tail -8 >&2 || true
+        exit 1
+      fi
+    done
     ;;
 
   ap-chan-switch)

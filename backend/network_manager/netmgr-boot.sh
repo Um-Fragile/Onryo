@@ -25,6 +25,31 @@ ONRYO_HOME="${ONRYO_HOME:-/opt/onryo}"
 ROLES_FILE="/etc/onryo/network-roles.json"
 WIFI_FILE="/etc/onryo/wifi-networks.json"
 
+# `netmgr-boot.sh stop` (used by onryo-netmgr.service ExecStop / `onryo stop`):
+# stop the AP daemons and release the AP address. Wi-Fi client links are left
+# to NetworkManager.
+if [[ "${1:-}" == "stop" ]]; then
+  log "Stopping Onryo AP daemons"
+  systemctl stop onryo-dnsmasq.service onryo-hostapd.service 2>&1 | tee -a "$LOG" || true
+  if [[ -f "$ROLES_FILE" ]]; then
+    python3 - <<'PYSTOP' 2>&1 | tee -a "$LOG" || true
+import json, pathlib, subprocess
+roles = json.load(open("/etc/onryo/network-roles.json"))
+for mac, role in roles.items():
+    if role != "ap":
+        continue
+    for p in pathlib.Path("/sys/class/net").iterdir():
+        try:
+            if (p / "address").read_text().strip() == mac:
+                subprocess.run(["ip", "addr", "flush", "dev", p.name])
+                print(f"[netmgr] released AP address on {p.name}")
+        except Exception:
+            pass
+PYSTOP
+  fi
+  exit 0
+fi
+
 log "Onryo network manager starting"
 
 if [[ ! -f "$ROLES_FILE" ]]; then
@@ -36,7 +61,7 @@ log "Roles file found: $ROLES_FILE"
 
 # Parse roles using python (already installed as a dependency)
 ONRYO_HOME="$ONRYO_HOME" python3 - <<'PYEOF'
-import json, subprocess, sys, os, pathlib
+import json, subprocess, sys, os, pathlib, time
 
 ONRYO_HOME = os.environ.get("ONRYO_HOME", "/opt/onryo")
 sys.path.insert(0, ONRYO_HOME)
@@ -75,13 +100,30 @@ def run(*cmd):
     return r
 
 
+def wait_iface(mac, timeout=45):
+    """USB adapters (out-of-tree drivers) can show up well after boot reaches
+    this point; wait for the MAC to appear instead of failing on a bad name."""
+    import time
+    end = time.time() + timeout
+    while True:
+        iface = resolve_iface(mac)
+        if iface or time.time() >= end:
+            return iface
+        time.sleep(1)
+
+
 uplink_iface  = None
 client_iface  = None
 ap_iface      = None
 pentest_iface = None
 
 for mac, role in roles.items():
-    iface = resolve_iface(mac) or mac
+    if role not in ("uplink", "client", "ap", "pentest"):
+        continue            # 'unassigned' and stray keys such as "comment"
+    iface = wait_iface(mac)
+    if not iface:
+        print(f"[netmgr] WARN: adapter {mac} (role {role}) not present after 45s - skipping it")
+        continue
     print(f"[netmgr] {mac} -> {iface} ({role})")
     if role == "uplink":  uplink_iface  = iface
     if role == "client":  client_iface  = iface
@@ -112,6 +154,8 @@ if ap_iface:
             run("ip", "link", "add", "name", bridge_name, "type", "bridge")
             run("ip", "link", "set", bridge_name, "up")
 
+        run("rfkill", "unblock", "wifi")
+        run("nmcli", "device", "set", ap_iface, "managed", "no")
         print(f"[netmgr] Starting management AP on {ap_iface} (regardless of uplink status)")
         ok, msg = ap_mgr.start()
         if ok:
@@ -148,21 +192,58 @@ if client_iface and is_wireless(client_iface):
 elif client_iface:
     print(f"[netmgr] Client adapter {client_iface} is wired (ethernet) – leaving to NetworkManager")
 
+def nm_running():
+    r = subprocess.run(["nmcli", "-t", "-f", "RUNNING", "general"], capture_output=True, text=True)
+    return r.returncode == 0 and r.stdout.strip() == "running"
+
+
+def nm_prepare(iface):
+    """Make sure NetworkManager is up, Wi-Fi is on and it manages *iface*
+    (on Ubuntu Server netplan/networkd may otherwise own or ignore it)."""
+    if not nm_running():
+        run("systemctl", "start", "NetworkManager.service")
+        for _ in range(15):
+            if nm_running():
+                break
+            time.sleep(1)
+    if not nm_running():
+        print("[netmgr] ERROR: NetworkManager is not running/installed - cannot connect Wi-Fi")
+        return False
+    run("rfkill", "unblock", "wifi")
+    run("nmcli", "radio", "wifi", "on")
+    run("nmcli", "device", "set", iface, "managed", "yes")
+    run("ip", "link", "set", iface, "up")
+    return True
+
+
 for role_name, iface in wireless_candidates:
     connected = False
-    for net in wifi_sorted:
-        if not net.get("enabled", True):
-            continue
-        ssid = net.get("ssid", "")
-        psk  = net.get("psk", "")
-        print(f"[netmgr] ({role_name}) Attempting connection to SSID: {ssid} via {iface}")
-        r = run("nmcli", "device", "wifi", "connect", ssid, "password", psk, "ifname", iface)
-        if r.returncode == 0:
-            print(f"[netmgr] ({role_name}) Connected to {ssid} via {iface}")
-            connected = True
-            break
-    if not connected:
-        print(f"[netmgr] ({role_name}) Could not connect {iface} to any saved network")
+    usable = [n for n in wifi_sorted if n.get("enabled", True) and n.get("ssid")]
+    if not usable:
+        print(f"[netmgr] ({role_name}) No saved Wi-Fi networks (empty SSID list) - add one in the web GUI")
+    elif nm_prepare(iface):
+        run("nmcli", "device", "wifi", "rescan", "ifname", iface)
+        time.sleep(4)
+        for net in usable:
+            ssid = net["ssid"]
+            psk  = net.get("psk", "")
+            for attempt in (1, 2, 3):
+                print(f"[netmgr] ({role_name}) Connecting {iface} to '{ssid}' (attempt {attempt}/3)")
+                cmd = ["nmcli", "--wait", "30", "device", "wifi", "connect", ssid]
+                if psk:
+                    cmd += ["password", psk]
+                cmd += ["ifname", iface]
+                r = run(*cmd)
+                if r.returncode == 0:
+                    print(f"[netmgr] ({role_name}) Connected to {ssid} via {iface}")
+                    connected = True
+                    break
+                time.sleep(5)
+                run("nmcli", "device", "wifi", "rescan", "ifname", iface)
+            if connected:
+                break
+        if not connected:
+            print(f"[netmgr] ({role_name}) Could not connect {iface} to any saved network")
 
 # Leave pentest adapter unmanaged (NM hands-off)
 if pentest_iface:
