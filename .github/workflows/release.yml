@@ -1,0 +1,37 @@
+name: Attach release assets
+
+# Runs when a release is published, or manually (Actions tab -> Run workflow)
+# to rebuild and re-attach the files to an existing release by tag name.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag (e.g. Onryo-v.002)"
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  assets:
+    runs-on: ubuntu-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Check out the release tag (full project, all files)
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Build archives of every tracked file
+        run: |
+          mkdir dist
+          git archive --format=zip    --prefix="Onryo-${TAG}/" -o "dist/Onryo-${TAG}.zip"    HEAD
+          git archive --format=tar.gz --prefix="Onryo-${TAG}/" -o "dist/Onryo-${TAG}.tar.gz" HEAD
+          unzip -l "dist/Onryo-${TAG}.zip" | tail -1
+
+      - name: Attach to the release (replaces existing copies)
+        run: gh release upload "${TAG}" dist/* --clobber --repo "${{ github.repository }}"
