@@ -33,7 +33,7 @@ After install the web UI is reachable at:
 Default credentials are printed at the end of the install run and
 stored in /etc/onryo/credentials (readable only by root and the onryo user).
 
-## **Manage instance with the following commands:**\
+## **Manage instance with the following commands:** \
 sudo onryo -start/stop\
 sudo onryo -status or --status or status
 
@@ -47,7 +47,7 @@ sudo onryo -status or --status or status
         auth/              Session token + password management
         db/                SQLite schema + helpers
         docker_manager/    Docker Engine API wrapper
-        input_guard/       evdev EVIOCGRAB daemon
+        input_guard/       evdev EVIOCGRAB daemon 
         network_manager/   Adapter roles, bridge, Wi-Fi, hostapd/dnsmasq AP
         privileged_helper/ Root-owned narrow-scope bash helper
         scanner/           Plugin discovery, inotify watcher
