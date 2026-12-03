@@ -218,9 +218,10 @@ def detect_missing_drivers() -> list[dict]:
                 "module": meta["module"],
                 "dkms": meta["dkms"],
                 "usb_desc": desc,
-                "fix": (f"Run 'sudo ./driver_setup.sh' (or the Install/Update "
-                        f"Wireless Drivers button) to build/install the "
-                        f"{meta['module']} DKMS driver." if meta["dkms"] else
+                "fix": (f"Run 'sudo onryo -repair-drivers' (or the Repair Drivers "
+                        f"button): it loads the in-kernel driver for this chipset "
+                        f"and only builds the {meta['module']} DKMS driver if the "
+                        f"kernel has none." if meta["dkms"] else
                         f"Run 'sudo ./driver_setup.sh' to check kernel/"
                         f"firmware support for {meta['module']}."),
             })

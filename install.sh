@@ -121,7 +121,26 @@ if [[ -f "$REPO_DIR/driver_setup.sh" ]]; then
     yes|y|true|1) DRIVER_PURGE_FLAG="--purge" ;;
     *)            DRIVER_PURGE_FLAG="--no-purge" ;;
   esac
-  bash "$REPO_DIR/driver_setup.sh" "$DRIVER_PURGE_FLAG" || log "WARNING: driver_setup.sh reported problems; re-run it manually to retry (sudo ./driver_setup.sh [--purge]), or use the Network page's 'Install/Update Wireless Drivers' button once Onryo is running."
+  # REPAIR: detect every wireless adapter; any that has no working driver gets one
+  # (in-kernel driver unblocked/loaded first, DKMS only as a last resort). Asked
+  # separately because it may comment out third-party modprobe.d blacklist entries
+  # (backed up first). Default YES: an adapter without a driver is useless to Onryo.
+  if [[ $NON_INTERACTIVE -eq 0 ]]; then
+    read -rp "Repair wireless adapters that have no working driver (re-enable in-kernel drivers blocked by blacklists, load firmware, rebuild DKMS as a last resort)? (yes/no) [yes]: " REPAIR_DRIVERS_ANSWER
+    REPAIR_DRIVERS_ANSWER="${REPAIR_DRIVERS_ANSWER:-yes}"
+  else
+    REPAIR_DRIVERS_ANSWER=$(preseed_get "repair_wireless_drivers" "true")
+  fi
+  DRIVER_EXTRA_FLAGS=()
+  case "$REPAIR_DRIVERS_ANSWER" in
+    yes|y|true|1) DRIVER_EXTRA_FLAGS+=("--repair") ;;
+  esac
+  # The safety net (roll back any wireless driver this run broke) is ON unless the
+  # preseed sets auto_repair_drivers=false.
+  case "$(preseed_get "auto_repair_drivers" "true")" in
+    false|no|0) DRIVER_EXTRA_FLAGS+=("--no-auto-repair") ;;
+  esac
+  bash "$REPO_DIR/driver_setup.sh" "$DRIVER_PURGE_FLAG" "${DRIVER_EXTRA_FLAGS[@]}" || log "WARNING: driver_setup.sh reported problems; re-run it manually to retry (sudo onryo -repair-drivers, or sudo ./driver_setup.sh --repair), or use the Network page's 'Install/Update Wireless Drivers' button once Onryo is running."
 fi
 
 # ---- Docker (optional) -------------------------------------------------------

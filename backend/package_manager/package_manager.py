@@ -23,9 +23,9 @@ HELPER_BIN = "/opt/onryo/backend/privileged_helper/helper.sh"
 _INSTALL_TIMEOUT = 600
 
 
-def _helper(action: str, timeout: int = 30) -> tuple[bool, str]:
+def _helper(action: str, *args: str, timeout: int = 30) -> tuple[bool, str]:
     result = subprocess.run(
-        ["sudo", HELPER_BIN, action],
+        ["sudo", HELPER_BIN, action, *args],
         capture_output=True, text=True, timeout=timeout,
     )
     if result.returncode != 0:
@@ -93,3 +93,11 @@ def install_wifi_drivers() -> tuple[bool, str]:
     themselves."""
     ok, msg = _helper("install-wifi-drivers", timeout=_INSTALL_TIMEOUT)
     return ok, msg or ("Wireless driver setup finished" if ok else "Wireless driver setup failed")
+
+
+def repair_wifi_drivers() -> tuple[bool, str]:
+    """Detect every wireless adapter and fix any that has no working driver
+    (in-kernel driver unblocked/loaded first, DKMS only as a last resort), then
+    verify nothing that worked before was broken. Same long timeout as installs."""
+    ok, msg = _helper("install-wifi-drivers", "--repair", "--no-purge", timeout=_INSTALL_TIMEOUT)
+    return ok, msg or ("Wireless driver repair finished" if ok else "Wireless driver repair failed")

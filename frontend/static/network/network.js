@@ -8,6 +8,7 @@ async function renderNetworkBase() {
     <div style="margin-bottom:.75rem">
       <button class="btn btn-ghost" onclick="discoverAdapters()">&#128269; Discover Devices</button>
       <button class="btn btn-ghost" onclick="installWifiDrivers()">&#128268; Install/Update Wireless Drivers</button>
+      <button class="btn btn-ghost" onclick="repairWifiDrivers()" title="Detect adapters and fix any that have no working driver">&#128295; Repair Drivers</button>
       <span style="color:var(--text-muted);font-size:.8rem;margin-left:.5rem">
         Finds new adapters, assigns default friendly names, and suggests roles for wireless adapters (ethernet is never auto-assigned).
       </span>
@@ -75,6 +76,18 @@ async function installWifiDrivers() {
     await loadMissingDrivers();
     await discoverAdapters();
   } catch (e) { alert('Driver setup failed: ' + e.message); }
+}
+
+async function repairWifiDrivers() {
+  if (!confirm('Detect wireless adapters and repair any that have no working driver? This may re-enable in-kernel drivers that a blacklist file disabled (the file is backed up first) and can take a few minutes. A Wi-Fi link used by this session could drop briefly.')) return;
+  try {
+    const res = await fetch('/api/network/repair-drivers', {method: 'POST'});
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { alert('Driver repair failed: ' + (data.detail || res.statusText)); return; }
+    alert(data.message || 'Driver repair finished. See /var/log/onryo/driver-setup.log for details.');
+    await loadMissingDrivers();
+    await discoverAdapters();
+  } catch (e) { alert('Driver repair failed: ' + e.message); }
 }
 
 async function loadAdapters() {

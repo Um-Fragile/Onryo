@@ -42,7 +42,7 @@ from mega_manager import mega_manager as mega
 from package_manager.package_manager import (
     get_status as pkg_get_status,
     install_docker, remove_docker, install_megacmd, remove_megacmd,
-    install_wifi_drivers,
+    install_wifi_drivers, repair_wifi_drivers,
 )
 from auth.auth import (
     router as auth_router, require_auth, verify_ws_token, request_token,
@@ -300,6 +300,15 @@ async def network_install_drivers(_token: str = Depends(require_auth)):
     check mt7921u kernel/firmware support. This is the ONLY place in Onryo
     (base project, not a plugin) that installs wireless adapter drivers."""
     ok, msg = install_wifi_drivers()
+    if not ok:
+        raise HTTPException(500, msg)
+    return {"ok": True, "message": msg}
+
+
+@app.post("/api/network/repair-drivers")
+async def network_repair_drivers(_token: str = Depends(require_auth)):
+    """Detect wireless adapters and repair any without a working driver."""
+    ok, msg = repair_wifi_drivers()
     if not ok:
         raise HTTPException(500, msg)
     return {"ok": True, "message": msg}

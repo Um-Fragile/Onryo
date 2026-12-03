@@ -6,6 +6,8 @@
                    guard, enabled plugin services)
   onryo -stop      stop everything, including the AP daemons
   onryo -restart   -stop, then -start
+  onryo -drivers          list wireless adapters and whether each has a working driver
+  onryo -repair-drivers   fix adapters with no working driver (needs sudo)
   onryo -diag      collect a report on why the AP/network setup fails (run with sudo
                    for the live hostapd test); saved under /var/log/onryo/
 
@@ -648,6 +650,26 @@ def diag():
     return 0
 
 
+
+def _driver_script():
+    for p in (os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "driver_setup.sh"),
+              "/opt/onryo/driver_setup.sh"):
+        if os.path.exists(p):
+            return os.path.abspath(p)
+    return None
+
+
+def drivers(repair=False):
+    script = _driver_script()
+    if not script:
+        print("driver_setup.sh not found (expected /opt/onryo/driver_setup.sh)")
+        return 1
+    if not repair:
+        return subprocess.call(["bash", script, "--detect"])
+    need_root()
+    return subprocess.call(["bash", script, "--repair", "--no-purge"])
+
+
 def main():
     cmd = (sys.argv[1] if len(sys.argv) > 1 else "").lstrip("-").lower()
     if cmd in ("status", "s"):
@@ -656,6 +678,10 @@ def main():
         return start()
     if cmd == "stop":
         return stop()
+    if cmd in ("drivers", "detect"):
+        return drivers(False)
+    if cmd in ("repair-drivers", "repair"):
+        return drivers(True)
     if cmd in ("diag", "diagnose"):
         if os.geteuid() != 0 and shutil.which("sudo") and not os.environ.get("ONRYO_NO_SUDO"):
             os.execvp("sudo", ["sudo", "-E", sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
