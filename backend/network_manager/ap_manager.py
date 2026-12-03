@@ -167,6 +167,9 @@ def render_hostapd_conf(
 
     # Base 802.11n block
     lines = [
+        # control socket: needed by hostapd_cli (channel switching/hopping, status)
+        "ctrl_interface=/run/hostapd",
+        "ctrl_interface_group=0",
         f"interface={iface}",
         bridge_ln.rstrip("\n"),
         f"driver=nl80211",

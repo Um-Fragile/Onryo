@@ -5,7 +5,7 @@
 # this explicit allow-list.
 
 set -euo pipefail
-LOGFILE="/var/log/onryo/helper.log"
+LOGFILE="${ONRYO_HELPER_LOG:-/var/log/onryo/helper.log}"
 mkdir -p "$(dirname "$LOGFILE")"
 
 log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [helper] $*" | tee -a "$LOGFILE" >&2; }
@@ -92,6 +92,25 @@ case "$ACTION" in
     rfkill unblock wifi 2>/dev/null || true
     nmcli device set "$IFACE" managed no 2>/dev/null || true
     ip link set "$IFACE" down 2>/dev/null || true
+    # hostapd must start from MANAGED (it switches the radio to AP mode itself).
+    # An interface left in MONITOR mode (e.g. by a pentest/scanner plugin) makes
+    # hostapd fail, so put it back first. Also fail early, with a clear reason,
+    # if the driver cannot do AP mode at all.
+    if iw dev "$IFACE" info >/dev/null 2>&1; then
+      CUR_TYPE=$(iw dev "$IFACE" info | awk '/^[[:space:]]*type /{print $2; exit}')
+      PHYN=$(iw dev "$IFACE" info | awk '/wiphy/{print "phy"$2; exit}')
+      if [[ -n "$PHYN" ]] && ! iw phy "$PHYN" info 2>/dev/null | grep -Eq '^[[:space:]]+\* AP$'; then
+        log "ERROR: $IFACE ($PHYN, driver $(basename "$(readlink -f /sys/class/net/$IFACE/device/driver 2>/dev/null)")) does not support AP mode"
+        exit 1
+      fi
+      if [[ -n "$CUR_TYPE" && "$CUR_TYPE" != "managed" && "$CUR_TYPE" != "AP" ]]; then
+        log "$IFACE is in '$CUR_TYPE' mode - switching to managed before starting the AP"
+        iw dev "$IFACE" set type managed || { log "ERROR: could not switch $IFACE to managed mode"; exit 1; }
+      fi
+    else
+      log "ERROR: interface $IFACE not found / not a wireless device"
+      exit 1
+    fi
     ip addr flush dev "$IFACE"
     ip addr add "$ADDR" dev "$IFACE"
     ip link set "$IFACE" up

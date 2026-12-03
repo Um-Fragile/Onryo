@@ -112,6 +112,7 @@ def wait_iface(mac, timeout=45):
         time.sleep(1)
 
 
+FAILED = []
 uplink_iface  = None
 client_iface  = None
 ap_iface      = None
@@ -161,9 +162,11 @@ if ap_iface:
         if ok:
             print(f"[netmgr] Management AP started on {ap_iface}: {msg}")
         else:
-            print(f"[netmgr] WARN: Management AP failed to start on {ap_iface}: {msg}")
+            print(f"[netmgr] ERROR: Management AP failed to start on {ap_iface}: {msg}")
+            FAILED.append("management AP")
     except Exception as exc:
-        print(f"[netmgr] WARN: Exception while starting management AP: {exc}")
+        print(f"[netmgr] ERROR: Exception while starting management AP: {exc}")
+        FAILED.append("management AP")
 else:
     print("[netmgr] No adapter assigned the 'ap' role – skipping management AP")
 
@@ -244,13 +247,22 @@ for role_name, iface in wireless_candidates:
                 break
         if not connected:
             print(f"[netmgr] ({role_name}) Could not connect {iface} to any saved network")
+            FAILED.append(f"{role_name} wifi")
 
 # Leave pentest adapter unmanaged (NM hands-off)
 if pentest_iface:
     run("nmcli", "device", "set", pentest_iface, "managed", "no")
     print(f"[netmgr] {pentest_iface} set unmanaged (pentest mode)")
 
+if FAILED:
+    print("[netmgr] Setup finished WITH FAILURES: " + ", ".join(FAILED))
+    sys.exit(2)
 print("[netmgr] Boot-time network setup complete")
 PYEOF
+PYRC=$?
 
+if [[ $PYRC -ne 0 ]]; then
+  log "Network manager finished with failures (exit $PYRC) - see lines above; 'onryo -status' summarises them"
+  exit "$PYRC"
+fi
 log "Network manager boot complete"

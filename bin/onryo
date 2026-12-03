@@ -315,6 +315,19 @@ def status():
             problems.append(f"AP interface {ap_iface} is not in AP mode (not broadcasting)")
         _, sta, _ = run("iw", "dev", ap_iface, "station", "dump")
         line(OK, f"connected clients: {len(re.findall(r'^Station ', sta, re.M))}")
+        if info["type"] == "monitor":
+            line(BAD, f"{ap_iface} is in MONITOR mode - an AP cannot run in monitor mode. "
+                      f"Switch it back with: sudo ip link set {ap_iface} down && "
+                      f"sudo iw dev {ap_iface} set type managed && sudo onryo -restart")
+        if not beaconing or any(unit_info(u).get("ActiveState") != "active" for u, _, _ in AP_UNITS):
+            _, jl, _ = run("journalctl", "-u", "onryo-hostapd", "-u", "onryo-dnsmasq",
+                           "-n", "8", "--no-pager", "-o", "cat")
+            if jl:
+                print("    last hostapd/dnsmasq log lines:")
+                for ln in jl.splitlines()[-8:]:
+                    print("      " + ln)
+            for ln in tail_issues(LOG_DIR / "helper.log", 3):
+                print("      helper: " + ln)
     print()
 
     # ---- recent network-setup problems ----
@@ -358,8 +371,16 @@ def start():
     order = ["onryo-netmgr.service", "onryo-scan.timer", "onryo-scan.service",
              "onryo-core.service", "onryo-input-guard.service"] + enabled_svc_units()
     for u in order:
-        rc, msg = systemctl("start", u)
-        print(f"  [{OK if rc == 0 else BAD}] start {u}" + (f"  - {msg}" if rc else ""))
+        verb = "start"
+        if u == "onryo-netmgr.service":
+            # netmgr is a RemainAfterExit one-shot: 'start' on an already-"active"
+            # unit does nothing, so a failed/half-done AP could never be retried.
+            ni = unit_info(u)
+            ap_up = all(unit_info(x[0]).get("ActiveState") == "active" for x in AP_UNITS)
+            if ni.get("ActiveState") == "active" and not ap_up:
+                verb = "restart"
+        rc, msg = systemctl(verb, u)
+        print(f"  [{OK if rc == 0 else BAD}] {verb} {u}" + (f"  - {msg}" if rc else ""))
         failed += rc != 0
     print()
     print("Run 'onryo -status' for the full picture.")
