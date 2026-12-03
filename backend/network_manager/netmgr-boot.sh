@@ -145,6 +145,8 @@ if ap_iface:
         cfg = ap_mgr.get_config()
         cfg["iface"] = ap_iface
         ap_mgr.save_config(cfg)
+        print(f"[netmgr] AP config: ssid={cfg.get('ssid')!r} band={cfg.get('band')} ch={cfg.get('channel')} "
+              f"width={cfg.get('width', 20)} fallback={'on' if cfg.get('ap_fallback', True) else 'off'}")
 
         # Bridge AP: if the saved config requests a bridge, make sure the
         # bridge device exists first so hostapd's bridge= directive can

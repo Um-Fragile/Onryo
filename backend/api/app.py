@@ -813,6 +813,7 @@ class APConfigBody(BaseModel):
     ap_ip: str = "192.168.42.1"
     dhcp_start: str = "192.168.42.10"
     dhcp_end: str = "192.168.42.100"
+    ap_fallback: bool = True   # retry with 2.4 GHz ch6 HT20 if the configured radio settings fail
     channel_hop: bool = False
     channel_hop_interval: int = 30
     channel_hop_list: list[int] = []

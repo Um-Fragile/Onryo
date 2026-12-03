@@ -6,6 +6,8 @@
                    guard, enabled plugin services)
   onryo -stop      stop everything, including the AP daemons
   onryo -restart   -stop, then -start
+  onryo -diag      collect a report on why the AP/network setup fails (run with sudo
+                   for the live hostapd test); saved under /var/log/onryo/
 
 '--status' / 'status' (and the same for start/stop/restart) also work.
 start/stop/restart need root and re-run themselves through sudo.
@@ -465,6 +467,187 @@ def stop():
     return 1 if failed else 0
 
 
+
+# --------------------------------------------------------------------------
+# diag: one report that pins down WHY the AP / network setup fails
+# --------------------------------------------------------------------------
+HELPER = "/opt/onryo/backend/privileged_helper/helper.sh"
+
+# (regex on hostapd/helper output, plain-English cause + fix)
+AP_CAUSES = [
+    (r"does not support AP mode|AP mode supported by driver: NO",
+     "The adapter/driver cannot do AP mode at all. Use another adapter for the 'ap' role "
+     "(the internal card or a supported USB adapter), or switch to a driver that supports AP."),
+    (r"Could not configure driver mode|nl80211: Failed to set interface .* into AP mode",
+     "The driver refused to enter AP mode. Usual causes: interface still managed by NetworkManager/"
+     "wpa_supplicant, or the out-of-tree driver doesn't support AP. Check the 'iw phy' section below."),
+    (r"Could not set channel|Channel \d+ not allowed|not allowed in this country|\(no IR\)|Failed to set channel",
+     "The configured channel isn't allowed (regulatory domain / DFS / 5 GHz not supported). "
+     "Try 2.4 GHz channel 6, and set the correct country code."),
+    (r"HT capability|VHT capability|ht_capab|Invalid .*capab",
+     "The adapter rejected the HT/VHT capabilities in the config - use 2.4 GHz HT20 (the AP fallback does this)."),
+    (r"Interface initialization failed|Could not connect to hostapd|failed to initialize",
+     "hostapd could not initialise the interface - see the hostapd debug lines below for the first error."),
+    (r"Operation not permitted|RF-kill|Soft blocked: yes|Hard blocked: yes",
+     "The radio is blocked (rfkill). Run: sudo rfkill unblock wifi"),
+    (r"Device or resource busy|resource busy",
+     "Something else (NetworkManager, wpa_supplicant, another hostapd) holds the interface."),
+    (r"No such device|not found / not a wireless device",
+     "The AP interface doesn't exist - the adapter isn't present or its driver isn't loaded."),
+]
+
+
+def _sec(out, title):
+    out.append("")
+    out.append("=" * 8 + " " + title + " " + "=" * 8)
+
+
+def _cmd(out, *cmd, timeout=15, tail=None):
+    rc, o, e = run(*cmd, timeout=timeout)
+    txt = (o + ("\n" + e if e else "")).strip()
+    if tail:
+        txt = "\n".join(txt.splitlines()[-tail:])
+    out.append("$ " + " ".join(cmd) + f"   (exit {rc})")
+    out.append(txt if txt else "(no output)")
+    return txt
+
+
+def diag():
+    import time
+    is_root = os.geteuid() == 0
+    out = []
+    out.append(f"Onryo diagnostic report  {time.strftime('%Y-%m-%d %H:%M:%S')}  (root={is_root})")
+
+    _sec(out, "versions")
+    _cmd(out, "uname", "-r")
+    _cmd(out, "hostapd", "-v")
+    _cmd(out, "iw", "--version")
+    _cmd(out, "nmcli", "-v")
+
+    ad = adapters()
+    _sec(out, "adapters / roles")
+    for mac, role, iface in ad:
+        out.append(f"{role:<10} {mac}  ->  {iface or 'NOT PRESENT'}")
+    ap_iface = next((i for _, r, i in ad if r == "ap" and i), None)
+    pentest = [i for _, r, i in ad if r == "pentest" and i]
+    if ap_iface and ap_iface in pentest:
+        out.append("!! the AP adapter is ALSO assigned the pentest role")
+    if not ap_iface:
+        out.append("!! no present adapter has the 'ap' role - the AP is never started (assign one on the Network page)")
+
+    _sec(out, "radio state")
+    _cmd(out, "rfkill", "list")
+    _cmd(out, "iw", "reg", "get")
+    _cmd(out, "nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device")
+
+    phy_text = ""
+    if ap_iface:
+        _sec(out, f"AP adapter {ap_iface}")
+        base = pathlib.Path("/sys/class/net") / ap_iface
+        try:
+            out.append("driver: " + os.path.basename(os.path.realpath(base / "device" / "driver")))
+        except Exception:
+            pass
+        info = _cmd(out, "iw", "dev", ap_iface, "info")
+        m = re.search(r"wiphy (\d+)", info)
+        if re.search(r"type monitor", info):
+            out.append("!! interface is in MONITOR mode - an AP cannot run there (the helper switches it back to managed)")
+        if m:
+            _, phy_text, _ = run("iw", "phy", f"phy{m.group(1)}", "info", timeout=20)
+            modes = re.search(r"Supported interface modes:(.*?)\n\t[A-Za-z]", phy_text, re.S)
+            out.append("supported interface modes: " + (" ".join(modes.group(1).split()) if modes else "?"))
+            has_ap = bool(modes and re.search(r"\* AP\b", modes.group(1)))
+            out.append("AP mode supported by driver: " + ("YES" if has_ap else "NO  <--- this alone prevents any AP"))
+            comb = re.search(r"valid interface combinations:(.*?)\n\t[A-Za-z]", phy_text, re.S)
+            if comb:
+                out.append("interface combinations: " + " ".join(comb.group(1).split()))
+            bands = re.findall(r"Band (\d+):", phy_text)
+            out.append(f"bands: {bands}   (Band 1 = 2.4 GHz, Band 2 = 5 GHz)")
+            usable = {"2.4": 0, "5": 0}
+            for ln in phy_text.splitlines():
+                mm = re.search(r"\* (\d{4})(?:\.\d+)? MHz \[\d+\]", ln)
+                if not mm or "disabled" in ln or "no IR" in ln:
+                    continue
+                usable["2.4" if int(mm.group(1)) < 3000 else "5"] += 1
+            out.append(f"usable channels (not disabled / no-IR under the current regulatory domain): "
+                       f"2.4 GHz={usable['2.4']}  5 GHz={usable['5']}")
+
+        _sec(out, "AP config (/etc/onryo/ap-config.json, password hidden)")
+        try:
+            cfg = json.loads((ETC / "ap-config.json").read_text())
+            cfg["password"] = "***"
+            out.append(json.dumps(cfg, indent=1))
+        except Exception as exc:
+            out.append(f"(cannot read: {exc})")
+        for f in ("hostapd-ap.conf",):
+            try:
+                txt = (ETC / f).read_text()
+                out.append(f"--- {f}")
+                out.append(re.sub(r"(wpa_passphrase=).*", r"\1***", txt))
+            except Exception as exc:
+                out.append(f"--- {f}: cannot read ({exc})")
+
+    _sec(out, "service state")
+    for u in ("onryo-netmgr", "onryo-hostapd", "onryo-dnsmasq", "NetworkManager"):
+        _cmd(out, "systemctl", "is-active", u)
+
+    _sec(out, "logs")
+    _cmd(out, "journalctl", "-u", "onryo-netmgr", "-u", "onryo-hostapd", "-u", "onryo-dnsmasq", "-b",
+         "--no-pager", "-o", "cat", tail=60, timeout=20)
+    for f in ("netmgr.log", "helper.log"):
+        p = LOG_DIR / f
+        out.append(f"--- tail {p}")
+        try:
+            out.append("\n".join(p.read_text(errors="replace").splitlines()[-30:]))
+        except Exception as exc:
+            out.append(f"(cannot read: {exc})")
+
+    hostapd_out = ""
+    if ap_iface and is_root and shutil.which("hostapd") and (ETC / "hostapd-ap.conf").exists():
+        _sec(out, "hostapd live test (hostapd -dd in the foreground for ~6s)")
+        was_active = unit_info("onryo-hostapd.service").get("ActiveState") == "active"
+        run("systemctl", "stop", "onryo-dnsmasq.service", "onryo-hostapd.service", timeout=30)
+        if os.path.exists(HELPER):
+            ip = "192.168.42.1/24"
+            try:
+                ip = json.loads((ETC / "ap-config.json").read_text()).get("ap_ip", "192.168.42.1") + "/24"
+            except Exception:
+                pass
+            _cmd(out, HELPER, "ap-setup", ap_iface, ip)
+        rc, o, e = run("timeout", "6", "hostapd", "-dd", str(ETC / "hostapd-ap.conf"), timeout=20)
+        hostapd_out = (o + "\n" + e).strip()
+        out.append("\n".join(hostapd_out.splitlines()[-45:]))
+        if was_active:
+            run("systemctl", "start", "onryo-hostapd.service", "onryo-dnsmasq.service", timeout=30)
+    elif ap_iface and not is_root:
+        out.append("")
+        out.append("(re-run with sudo for the hostapd live test: sudo onryo -diag)")
+
+    # ---- verdict
+    blob = "\n".join(out)
+    causes = [why for rx, why in AP_CAUSES if re.search(rx, blob, re.I)]
+    _sec(out, "LIKELY CAUSE")
+    if causes:
+        for why in dict.fromkeys(causes):
+            out.append("* " + why)
+    else:
+        out.append("No known signature matched. Send this whole report; the first error line in the "
+                   "hostapd live test above is usually the real reason.")
+
+    report = "\n".join(out)
+    path = LOG_DIR / f"diag-{time.strftime('%Y%m%d-%H%M%S')}.txt"
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        path.write_text(report)
+        os.chmod(path, 0o644)
+        saved = f"\nReport saved to {path}"
+    except OSError:
+        saved = "\n(could not save the report to disk)"
+    print(report)
+    print(saved)
+    return 0
+
+
 def main():
     cmd = (sys.argv[1] if len(sys.argv) > 1 else "").lstrip("-").lower()
     if cmd in ("status", "s"):
@@ -473,6 +656,10 @@ def main():
         return start()
     if cmd == "stop":
         return stop()
+    if cmd in ("diag", "diagnose"):
+        if os.geteuid() != 0 and shutil.which("sudo") and not os.environ.get("ONRYO_NO_SUDO"):
+            os.execvp("sudo", ["sudo", "-E", sys.executable, os.path.abspath(__file__)] + sys.argv[1:])
+        return diag()
     if cmd == "restart":
         rc = stop()
         return start() or rc

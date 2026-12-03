@@ -331,6 +331,12 @@ async function loadAPConfig() {
         </div>` : ''}
 
         <div class="form-group">
+          <label class="form-label">AP fallback</label>
+          <label class="toggle-switch"><input type="checkbox" id="ap-fallback" ${cfg.ap_fallback!==false?'checked':''} /><span class="toggle-slider"></span></label>
+          <small style="color:var(--text-muted);display:block;margin-top:0.25rem">If the AP fails with the settings above, retry once with 2.4 GHz channel 6 / HT20 so you still get an AP.</small>
+        </div>
+
+        <div class="form-group">
           <label class="form-label">AP IP Address</label>
           <input id="ap-ip" class="form-input" value="${cfg.ap_ip||'192.168.42.1'}" />
         </div>
@@ -468,6 +474,7 @@ async function saveAPConfig() {
     band:                 document.getElementById('ap-band')?.value || 'bg',
     width:                getInt('ap-width') || 20,
     ieee80211ac:          getBool('ap-ieee80211ac'),
+    ap_fallback:          getBool('ap-fallback'),
     channel:              getInt('ap-channel') || 6,
     ap_ip:                getVal('ap-ip') || '192.168.42.1',
     channel_hop:          getBool('ap-hop-enabled'),

@@ -410,6 +410,26 @@ class APManager:
 
     # ---- config ------------------------------------------------------------
 
+    @staticmethod
+    def resolve_role_iface() -> str | None:
+        """Interface currently holding the 'ap' role. Roles are stored by MAC (names
+        like wlan1/wlx... are not stable across reboots/replugs), so look the MAC
+        up in /sys/class/net each time."""
+        try:
+            roles = json.loads((Path(os.environ.get("ONRYO_NET_ROLES", "/etc/onryo/network-roles.json"))).read_text())
+        except Exception:
+            return None
+        for mac, role in roles.items():
+            if role != "ap":
+                continue
+            for p in Path("/sys/class/net").iterdir():
+                try:
+                    if (p / "address").read_text().strip().lower() == mac.lower():
+                        return p.name
+                except OSError:
+                    pass
+        return None
+
     def get_config(self) -> dict[str, Any]:
         cfg_file = _ETC / "ap-config.json"
         if cfg_file.exists():
@@ -425,23 +445,29 @@ class APManager:
             "ap_ip":              "192.168.42.1",
             "dhcp_start":         "192.168.42.10",
             "dhcp_end":           "192.168.42.100",
+            "ap_fallback":        True,
             "channel_hop":        False,
             "channel_hop_interval": 30,
             "channel_hop_list":   [],
         }
 
     def save_config(self, cfg: dict) -> None:
-        _write_private(_ETC / "ap-config.json", json.dumps(cfg, indent=2))
+        """Persist *cfg* MERGED over what is on disk. The GUI form does not send
+        'iface'/'bridge', so a plain overwrite dropped them and the AP then fell
+        back to 'wlan0' -- usually the wrong adapter."""
+        merged = self.get_config() if (_ETC / "ap-config.json").exists() else {}
+        merged.update(cfg)
+        _write_private(_ETC / "ap-config.json", json.dumps(merged, indent=2))
 
     # ---- lifecycle ---------------------------------------------------------
 
     def _iface(self) -> str:
         cfg = self.get_config()
-        return cfg.get("iface", "wlan0")
+        return self.resolve_role_iface() or cfg.get("iface", "wlan0")
 
     def start(self) -> tuple[bool, str]:
         cfg   = self.get_config()
-        iface = cfg.get("iface", "wlan0")
+        iface = self._iface()
         ap_ip = cfg.get("ap_ip", "192.168.42.1")
         try:
             write_configs(iface, cfg)
@@ -449,13 +475,30 @@ class APManager:
             if not ok:
                 return False, f"ap-setup failed: {msg}"
             ok, msg = _helper("ap-start-daemons")
+            note = ""
+            if not ok and cfg.get("ap_fallback", True):
+                # The configured radio settings can be rejected by a given adapter/driver
+                # (unsupported HT/VHT capabilities, a 5 GHz/DFS channel, ...). Retry once
+                # with the most widely supported profile instead of leaving no AP at all.
+                compat = dict(cfg, band="bg", channel=6, width=20, ieee80211ac=False)
+                same = all(cfg.get(k) == compat[k] for k in ("band", "channel", "width", "ieee80211ac"))
+                if not same:
+                    logger.warning("AP failed with configured settings (%s); retrying 2.4 GHz ch6 HT20", msg.splitlines()[-1:] or msg)
+                    write_configs(iface, compat)
+                    ok2, msg2 = _helper("ap-start-daemons")
+                    if ok2:
+                        ok, note = True, (" (FALLBACK profile: 2.4 GHz ch 6, HT20 - the configured "
+                                          "settings failed: " + (msg.strip().splitlines() or ["?"])[-1] + ")")
+                    else:
+                        write_configs(iface, cfg)           # keep the operator's settings on disk
+                        msg = msg + " | fallback also failed: " + msg2
             if not ok:
                 return False, f"ap-start-daemons failed: {msg}"
             if cfg.get("channel_hop"):
                 hop_list     = cfg.get("channel_hop_list") or self._default_hop_list(cfg.get("band", "bg"))
                 hop_interval = int(cfg.get("channel_hop_interval", 30))
                 self.start_channel_hopping(hop_list, hop_interval)
-            return True, "AP started"
+            return True, "AP started" + note
         except Exception as exc:
             return False, str(exc)
 
