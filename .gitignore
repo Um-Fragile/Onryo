@@ -1,0 +1,23 @@
+# Python
+__pycache__/
+*.py[cod]
+venv/
+.venv/
+*.egg-info/
+
+# Runtime / local state
+*.db
+*.db-wal
+*.db-shm
+*.log
+onryo.env
+preseed.json
+.env
+*.pem
+*.key
+
+# Editor / OS
+.vscode/
+.idea/
+*.swp
+.DS_Store
