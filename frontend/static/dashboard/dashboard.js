@@ -277,10 +277,10 @@ async function populateWidgets() {
         const cpu = res.cpu && res.cpu.percent != null ? res.cpu.percent : null;
         const mem = res.memory && res.memory.percent != null ? res.memory.percent : null;
         const t = res.temperature_summary || {};
-        const temp = t.available && t.cpu_c != null ? ` · ${Math.round(t.cpu_c)}°C` : '';
+        const temp = t.available && t.cpu_c != null ? ` · Temp ${Math.round(t.cpu_c)}°C` : '';
         // prefer the pool-aware figure (on ZFS the per-dataset number is misleading)
         const ds = res.disk_summary && res.disk_summary.available && res.disk_summary.mounts.find(m => m.mountpoint === '/');
-        resEl.textContent = `CPU ${fmt(cpu)}% · RAM ${fmt(mem)}% · ${fmt(ds ? ds.percent : disk.percent)}% disk${temp}`;
+        resEl.textContent = `CPU ${fmt(cpu)}% · RAM ${fmt(mem)}% · Disk ${fmt(ds ? ds.percent : disk.percent)}%${temp}`;
       }
     }
 
