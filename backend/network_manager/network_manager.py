@@ -493,6 +493,16 @@ def restore_bridges() -> list[tuple[str, bool, str]]:
                 out.append((iface, True, f"{iface} -> {bridge}"))
             except Exception as exc:
                 out.append((iface, False, str(exc)))
+                if "access-point adapter" in str(exc):
+                    # saved by an older version that let the AP adapter be bridged (it breaks the AP's DHCP):
+                    # forget it so it is not retried at every boot
+                    d = _load_bridges()
+                    if mac in d.get(bridge, []):
+                        d[bridge].remove(mac)
+                        try:
+                            _save_bridges(d)
+                        except OSError:
+                            pass
     return out
 
 

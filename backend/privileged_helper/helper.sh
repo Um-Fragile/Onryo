@@ -138,6 +138,22 @@ PT_NSETC="${ONRYO_NETNS_ETC:-/etc/netns}/$PT_NS"
 PT_UNIT="onryo-pentest-capture"
 PT_IPV4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 
+# is <mac> tagged with <role> in network-roles.json?
+role_is() {   # <mac> <role>
+  python3 - "${ONRYO_NET_ROLES:-${ONRYO_ETC:-/etc/onryo}/network-roles.json}" "$1" "$2" <<'PY'
+import json, sys
+try:
+    roles = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+mac = sys.argv[2].lower()
+sys.exit(0 if any(k.lower() == mac and v == sys.argv[3] for k, v in roles.items()) else 1)
+PY
+}
+
+# the AP is deliberately bridged only when hostapd's config has a bridge= line
+ap_conf_has_bridge() { grep -q '^bridge=' "${ONRYO_HOSTAPD_CONF:-${ONRYO_ETC:-/etc/onryo}/hostapd-ap.conf}" 2>/dev/null; }
+
 # the privilege boundary: only an adapter the operator gave the 'pentest' role may be touched
 pt_role_ok() {   # <mac>
   python3 - "$PT_ROLES" "$1" <<'PY'
@@ -364,6 +380,13 @@ case "$ACTION" in
     [[ "$IFACE" != "$BRIDGE" ]] || { log "ERROR: cannot add a bridge to itself"; exit 1; }
     [[ -d "/sys/class/net/$IFACE" ]] || { log "ERROR: interface $IFACE does not exist (is the adapter plugged in / its driver loaded?)"; exit 1; }
     log "bridge-add $IFACE -> $BRIDGE"
+    # The Onryo AP is routed: its address and DHCP server live on this very interface. Making it a bridge
+    # port flushes that address, so clients would join the Wi-Fi but never get an IP.
+    if ! ap_conf_has_bridge && { [[ "$(sed -n 's/^interface=//p' "${ONRYO_HOSTAPD_CONF:-${ONRYO_ETC:-/etc/onryo}/hostapd-ap.conf}" 2>/dev/null | head -1)" == "$IFACE" ]] \
+         || role_is "$(<"/sys/class/net/$IFACE/address")" ap; }; then
+      log "ERROR: $IFACE is the access-point adapter. It cannot be added to a bridge: the Onryo AP runs routed with its own DHCP server on this interface, which stops working on a bridge port (clients would join but get no IP address)."
+      exit 1
+    fi
     # Never cut the server off: the interface carrying the default route is its internet/management link.
     if ip -4 route show default dev "$IFACE" 2>/dev/null | grep -q .; then
       log "ERROR: $IFACE carries the server's default route (its internet/management link); bridging it would cut the server off"
@@ -422,6 +445,10 @@ case "$ACTION" in
     # wpa_supplicant, otherwise it fails with "Could not configure driver mode".
     rfkill unblock wifi 2>/dev/null || true
     nmcli device set "$IFACE" managed no 2>/dev/null || true
+    if [[ -e "/sys/class/net/$IFACE/master" ]] && ! ap_conf_has_bridge; then
+      log "WARN: $IFACE was a member of bridge $(basename "$(readlink -f "/sys/class/net/$IFACE/master")") - removing it: the Onryo AP runs routed with its own DHCP, which cannot work on a bridge port"
+      ip link set "$IFACE" nomaster || true
+    fi
     ip link set "$IFACE" down 2>/dev/null || true
     # hostapd must start from MANAGED (it switches the radio to AP mode itself).
     # An interface left in MONITOR mode (e.g. by a pentest/scanner plugin) makes

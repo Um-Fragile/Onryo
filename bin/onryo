@@ -388,6 +388,25 @@ def status():
             problems.append(f"AP interface {ap_iface} is not in AP mode (not broadcasting)")
         _, sta, _ = run("iw", "dev", ap_iface, "station", "dump")
         line(OK, f"connected clients: {len(re.findall(r'^Station ', sta, re.M))}")
+        # ---- can clients get an IP address? (the AP interface must hold the AP address and dnsmasq must listen) ----
+        want_ip = cfg.get("ap_ip", "192.168.42.1")
+        _, have_addr, _ = run("ip", "-4", "-o", "addr", "show", "dev", ap_iface)
+        if re.search(rf"\b{re.escape(want_ip)}/", have_addr):
+            line(OK, f"{ap_iface} holds the AP address {want_ip}")
+        else:
+            line(BAD, f"{ap_iface} does NOT hold the AP address {want_ip} - clients would join but get no IP")
+            problems.append(f"AP interface {ap_iface} has no address {want_ip} - run: sudo onryo -restart")
+        _mp = pathlib.Path("/sys/class/net") / ap_iface / "master"
+        if _mp.exists() and not cfg.get("bridge"):
+            line(BAD, f"{ap_iface} is a port of bridge {os.path.basename(os.path.realpath(_mp))} - the routed AP cannot hand out IPs "
+                      f"from a bridge port. Remove it from the bridge (Network > Adapters & Wi-Fi), then: sudo onryo -restart")
+            problems.append(f"AP interface {ap_iface} is a bridge port - DHCP cannot work")
+        if cfg.get("dhcp_enabled", True):
+            _, ss, _ = run("ss", "-H", "-l", "-u", "-n", "sport = :67")
+            line(OK if ss.strip() else BAD, "DHCP server listening on udp 67" if ss.strip()
+                 else "nothing is listening on udp 67 - dnsmasq (DHCP) is not running")
+            if not ss.strip():
+                problems.append("DHCP (dnsmasq) is not listening - clients get no IP address")
         # ---- AP network (IP / DHCP / DNS) ----
         try:
             _dns = ", ".join(cfg.get("dns_servers") or ["1.1.1.1"])
@@ -546,6 +565,13 @@ HELPER = "/opt/onryo/backend/privileged_helper/helper.sh"
 
 # (regex on hostapd/helper output, plain-English cause + fix)
 AP_CAUSES = [
+    (r"DIAG: AP interface has no address",
+     "The AP interface lost its address (192.168.42.1 or your AP IP), so dnsmasq cannot hand out IPs. "
+     "Run: sudo onryo -restart (the AP setup re-adds it)."),
+    (r"DIAG: AP interface is a bridge port",
+     "The AP adapter was added to a bridge. A bridge port cannot hold the AP address, so DHCP stops working. "
+     "Remove it from the bridge (Network > Adapters & Wi-Fi) and run: sudo onryo -restart. (Newer Onryo "
+     "versions refuse to bridge the AP adapter and detach it automatically when the AP starts.)"),
     (r"does not support AP mode|AP mode supported by driver: NO",
      "The adapter/driver cannot do AP mode at all. Use another adapter for the 'ap' role "
      "(the internal card or a supported USB adapter), or switch to a driver that supports AP."),
@@ -665,6 +691,35 @@ def diag():
                 out.append(re.sub(r"(wpa_passphrase=).*", r"\1***", txt))
             except Exception as exc:
                 out.append(f"--- {f}: cannot read ({exc})")
+
+    if ap_iface:
+        _sec(out, "DHCP: can clients get an address?")
+        _, addr_out, _ = run("ip", "-4", "-o", "addr", "show", "dev", ap_iface)
+        out.append(f"$ ip -4 addr show dev {ap_iface}\n{addr_out.strip() or '(no IPv4 address!)'}")
+        try:
+            want_ip = json.loads((ETC / "ap-config.json").read_text()).get("ap_ip", "192.168.42.1")
+        except Exception:
+            want_ip = "192.168.42.1"
+        if want_ip not in addr_out:
+            out.append(f"!! {ap_iface} does not hold the AP address {want_ip}: dnsmasq cannot serve DHCP without it")
+            evidence.append("DIAG: AP interface has no address")
+        mp = pathlib.Path("/sys/class/net") / ap_iface / "master"
+        if mp.exists():
+            out.append(f"!! {ap_iface} is a port of bridge {os.path.basename(os.path.realpath(mp))}")
+            evidence.append("DIAG: AP interface is a bridge port")
+        _cmd(out, "ss", "-l", "-u", "-n", "-p", "sport = :67")
+        _cmd(out, "iptables", "-w", "-v", "-n", "-L", "ONRYO-IN")
+        _cmd(out, "iptables", "-w", "-v", "-n", "-L", "ONRYO-OUT")
+        out.append("--- dnsmasq-ap.conf")
+        try:
+            out.append((ETC / "dnsmasq-ap.conf").read_text())
+        except Exception as exc:
+            out.append(f"cannot read: {exc}")
+        _, dj, _ = run("journalctl", "-u", "onryo-dnsmasq", "-b", "--no-pager", "-o", "cat", timeout=20)
+        dh = [l for l in dj.splitlines() if re.search(r"DHCP|dnsmasq-dhcp|failed|cannot|error", l, re.I)][-25:]
+        out.append("--- last DHCP lines from dnsmasq (DHCPDISCOVER without DHCPOFFER = the offer is not leaving; "
+                   "no DISCOVER at all = the request never reaches dnsmasq)")
+        out.extend(dh or ["(none - dnsmasq has logged no DHCP traffic since boot)"])
 
     _sec(out, "internet sharing (NAT) for AP clients")
     _cmd(out, "ip", "-4", "route", "show")

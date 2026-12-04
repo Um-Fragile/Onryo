@@ -405,6 +405,7 @@ def render_dnsmasq_conf(
         "dhcp-leasefile=/var/lib/misc/dnsmasq.leases",
         "domain-needed",
         "bogus-priv",
+        "log-dhcp",                      # DISCOVER/OFFER/REQUEST/ACK lines in the journal (onryo -diag shows them)
     ]
     lines += [f"server={s}" for s in servers]
     if dns_domain:
