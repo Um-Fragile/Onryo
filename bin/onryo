@@ -364,6 +364,28 @@ def status():
             problems.append(f"AP interface {ap_iface} is not in AP mode (not broadcasting)")
         _, sta, _ = run("iw", "dev", ap_iface, "station", "dump")
         line(OK, f"connected clients: {len(re.findall(r'^Station ', sta, re.M))}")
+        # ---- internet sharing for AP clients ----
+        share_on = cfg.get("share_internet", True)
+        _, routes, _ = run("ip", "-4", "route", "show", "default")
+        defdevs = [m for m in re.findall(r"dev (\S+)", routes) if m != ap_iface]
+        _, fwd, _ = run("sysctl", "-n", "net.ipv4.ip_forward")
+        rc_f, _, _ = run("iptables", "-w", "-C", "FORWARD", "-j", "ONRYO-FWD")
+        rc_n, _, _ = run("iptables", "-w", "-t", "nat", "-C", "POSTROUTING", "-j", "ONRYO-NAT")
+        rules_ok = rc_f == 0 and rc_n == 0
+        if os.geteuid() != 0 and not rules_ok:
+            rules_ok = None          # iptables needs root: cannot tell
+        if not share_on:
+            line(WARN, "internet sharing for AP clients is OFF (enable it on the Network page: 'Share internet')")
+        else:
+            line(WARN if rules_ok is None else (OK if rules_ok and fwd.strip() == "1" else BAD),
+                 f"internet sharing: rules {'(run with sudo to check)' if rules_ok is None else ('present' if rules_ok else 'MISSING')}, ip_forward={fwd.strip() or '?'}")
+            if rules_ok is False or fwd.strip() != "1":
+                problems.append("AP internet sharing (NAT) is enabled but not active - run: sudo onryo -restart")
+            if defdevs:
+                line(OK, f"uplink for AP clients: {', '.join(defdevs)} (default route)")
+            else:
+                line(WARN, "no uplink with a default route - AP clients can connect but have NO internet "
+                           "(connect the uplink adapter to Wi-Fi/ethernet)")
         if info["type"] == "monitor":
             line(BAD, f"{ap_iface} is in MONITOR mode - an AP cannot run in monitor mode. "
                       f"Switch it back with: sudo ip link set {ap_iface} down && "
@@ -596,6 +618,12 @@ def diag():
                 out.append(re.sub(r"(wpa_passphrase=).*", r"\1***", txt))
             except Exception as exc:
                 out.append(f"--- {f}: cannot read ({exc})")
+
+    _sec(out, "internet sharing (NAT) for AP clients")
+    _cmd(out, "ip", "-4", "route", "show")
+    _cmd(out, "sysctl", "net.ipv4.ip_forward")
+    _cmd(out, "iptables", "-w", "-S", "ONRYO-FWD")
+    _cmd(out, "iptables", "-w", "-t", "nat", "-S", "ONRYO-NAT")
 
     _sec(out, "service state")
     for u in ("onryo-netmgr", "onryo-hostapd", "onryo-dnsmasq", "NetworkManager"):

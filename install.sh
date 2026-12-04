@@ -90,6 +90,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
   sqlite3 \
   hostapd dnsmasq \
   iw rfkill wpasupplicant \
+  iptables \
   network-manager \
   udev \
   iproute2 iputils-ping \

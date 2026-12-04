@@ -823,6 +823,7 @@ class APConfigBody(BaseModel):
     dhcp_start: str = "192.168.42.10"
     dhcp_end: str = "192.168.42.100"
     ap_fallback: bool = True   # retry with 2.4 GHz ch6 HT20 if the configured radio settings fail
+    share_internet: bool = True   # NAT AP clients out through the uplink (default route)
     channel_hop: bool = False
     channel_hop_interval: int = 30
     channel_hop_list: list[int] = []
@@ -841,6 +842,11 @@ async def api_ap_save(body: APConfigBody, _token: str = Depends(require_auth)):
         _ap.save_config(body.dict())
     except OSError as exc:
         raise HTTPException(500, f"Could not save AP config: {exc}")
+    # apply the sharing toggle to a running AP right away (harmless if the AP is down)
+    try:
+        _ap.apply_sharing()
+    except Exception:
+        pass
     return {"ok": True}
 
 @app.post("/api/network/ap/start")

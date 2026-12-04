@@ -446,6 +446,7 @@ class APManager:
             "dhcp_start":         "192.168.42.10",
             "dhcp_end":           "192.168.42.100",
             "ap_fallback":        True,
+            "share_internet":     True,
             "channel_hop":        False,
             "channel_hop_interval": 30,
             "channel_hop_list":   [],
@@ -494,6 +495,7 @@ class APManager:
                         msg = msg + " | fallback also failed: " + msg2
             if not ok:
                 return False, f"ap-start-daemons failed: {msg}"
+            note += self._apply_sharing(iface, cfg)
             if cfg.get("channel_hop"):
                 hop_list     = cfg.get("channel_hop_list") or self._default_hop_list(cfg.get("band", "bg"))
                 hop_interval = int(cfg.get("channel_hop_interval", 30))
@@ -501,6 +503,26 @@ class APManager:
             return True, "AP started" + note
         except Exception as exc:
             return False, str(exc)
+
+    def _apply_sharing(self, iface: str, cfg: dict) -> str:
+        """Turn internet sharing (NAT from the AP subnet out through whatever link has the
+        default route) on or off according to cfg['share_internet']. Never fails the AP:
+        returns a note for the status message."""
+        if cfg.get("share_internet", True):
+            ok, msg = _helper("ap-share", "on", iface)
+            if ok:
+                return " + internet sharing on"
+            logger.warning("Internet sharing could not be enabled: %s", msg)
+            return " (WARNING: internet sharing failed: " + ((msg.strip().splitlines() or ["?"])[-1]) + ")"
+        _helper("ap-share", "off")
+        return " (internet sharing is off)"
+
+    def apply_sharing(self) -> tuple[bool, str]:
+        """Re-apply the share_internet setting to a running AP (called when it is toggled
+        in the GUI). Turning it ON needs the AP interface to hold its address."""
+        cfg = self.get_config()
+        note = self._apply_sharing(self._iface(), cfg)
+        return ("WARNING" not in note), note.strip()
 
     def stop(self) -> tuple[bool, str]:
         self.stop_channel_hopping()

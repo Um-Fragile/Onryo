@@ -90,6 +90,19 @@ async function repairWifiDrivers() {
   } catch (e) { alert('Driver repair failed: ' + e.message); }
 }
 
+const ROLE_INFO = {
+  uplink:     {label: 'uplink - internet connection',
+               desc: "The adapter that connects this server to the internet (Wi-Fi to your router/hotspot, or ethernet). It joins the saved Wi-Fi networks below on boot. Its connection is what AP clients are given when 'Share internet' is on. Protected: it cannot be bridged or used for anything else."},
+  client:     {label: 'client - 2nd Wi-Fi link',
+               desc: "A second Wi-Fi adapter that JOINS a saved Wi-Fi network as a normal station (like a phone does). It does not broadcast anything. Use it for a backup/extra internet link or to reach another network. Uses the same saved-networks list as the uplink."},
+  ap:         {label: 'ap - broadcasts the Onryo Wi-Fi',
+               desc: "The adapter that CREATES the Onryo access point (SSID, password and channel are under 'Access point' below). Devices connect to it, get an IP from this server and (if enabled) internet via the uplink. Needs a driver that supports AP mode."},
+  pentest:    {label: 'pentest - hands off (monitor/injection)',
+               desc: "Reserved for security tools/plugins. Onryo leaves it unmanaged (NetworkManager is told not to touch it) so it can be put into monitor mode or used for packet injection. It has no internet and serves no clients."},
+  unassigned: {label: 'unassigned - not used',
+               desc: "Onryo ignores this adapter."}
+};
+
 async function loadAdapters() {
   const adapters = await fetch('/api/network/adapters').then(r => r.json());
   const capBadge = (v, yes, no) => v === true ? `<span style="color:var(--success)">${yes}</span>`
@@ -111,7 +124,7 @@ async function loadAdapters() {
       <td>
         <select onchange="setRole('${a.mac}', this.value)" style="background:var(--input-bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px;">
           ${['uplink','client','ap','pentest','unassigned'].map(r =>
-            `<option value="${r}" ${a.role===r?'selected':''}>${r}</option>`
+            `<option value="${r}" title="${ROLE_INFO[r].desc.replace(/"/g,'&quot;')}" ${a.role===r?'selected':''}>${ROLE_INFO[r].label}</option>`
           ).join('')}
         </select>
       </td>
@@ -121,6 +134,12 @@ async function loadAdapters() {
     </tr>`).join('');
 
   document.getElementById('adapter-table').innerHTML = `
+    <details style="margin-bottom:.75rem" open>
+      <summary style="cursor:pointer"><strong>What do the roles mean?</strong></summary>
+      <ul style="margin:.4rem 0 0 1.1rem;font-size:.85rem;color:var(--text-muted)">
+        ${Object.entries(ROLE_INFO).map(([k, v]) => `<li><strong style="color:var(--text)">${k}</strong> &mdash; ${v.desc}</li>`).join('')}
+      </ul>
+    </details>
     <table>
       <thead><tr><th>Friendly Name</th><th>Name</th><th>Type</th><th>MAC</th><th>State</th><th>Role</th><th>Actions</th></tr></thead>
       <tbody>${tbody}</tbody>
@@ -344,6 +363,12 @@ async function loadAPConfig() {
         </div>` : ''}
 
         <div class="form-group">
+          <label class="form-label">Share internet with AP clients</label>
+          <label class="toggle-switch"><input type="checkbox" id="ap-share" ${cfg.share_internet!==false?'checked':''} /><span class="toggle-slider"></span></label>
+          <small style="color:var(--text-muted);display:block;margin-top:0.25rem">Phones/laptops that join this AP get internet through whichever link the server uses to reach the internet (the uplink adapter, or ethernet). Done with NAT; follows the uplink automatically and needs no per-adapter setup. Off = AP clients can only reach this server.</small>
+        </div>
+
+        <div class="form-group">
           <label class="form-label">AP fallback</label>
           <label class="toggle-switch"><input type="checkbox" id="ap-fallback" ${cfg.ap_fallback!==false?'checked':''} /><span class="toggle-slider"></span></label>
           <small style="color:var(--text-muted);display:block;margin-top:0.25rem">If the AP fails with the settings above, retry once with 2.4 GHz channel 6 / HT20 so you still get an AP.</small>
@@ -488,6 +513,7 @@ async function saveAPConfig() {
     width:                getInt('ap-width') || 20,
     ieee80211ac:          getBool('ap-ieee80211ac'),
     ap_fallback:          getBool('ap-fallback'),
+    share_internet:       getBool('ap-share'),
     channel:              getInt('ap-channel') || 6,
     ap_ip:                getVal('ap-ip') || '192.168.42.1',
     channel_hop:          getBool('ap-hop-enabled'),

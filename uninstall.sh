@@ -14,6 +14,9 @@ LOG_DIR="/var/log/onryo"
 UNINSTALL_LOG="/var/log/onryo-uninstall.log"   # outside LOG_DIR (may be removed)
 SYSTEMD_DIR="/etc/systemd/system"
 
+# remove the AP's internet-sharing (NAT/forward) rules before the helper disappears
+[[ -x /opt/onryo/backend/privileged_helper/helper.sh ]] && /opt/onryo/backend/privileged_helper/helper.sh ap-share off >/dev/null 2>&1 || true
+
 KEEP_CONFIG=0
 KEEP_LOGS=0
 REMOVE_DOCKER=0

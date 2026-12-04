@@ -10,6 +10,51 @@ mkdir -p "$(dirname "$LOGFILE")"
 
 log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [helper] $*" | tee -a "$LOGFILE" >&2; }
 
+
+# ---- internet sharing for the AP (NAT) -------------------------------------
+# Own iptables chains (ONRYO-FWD / ONRYO-NAT) so Docker's and the admin's rules are never
+# touched and everything can be removed cleanly. The rules are keyed on the AP interface and
+# its subnet only (NOT on a named uplink): traffic leaving through ANY other interface is
+# NATed, so it follows whichever link currently has the default route (Wi-Fi uplink,
+# ethernet, ...) with no re-configuration. No default route = no internet, nothing leaks.
+SYSCTL_FILE="${ONRYO_SYSCTL_FILE:-/etc/sysctl.d/99-onryo-ap.conf}"
+
+share_clear() {
+  command -v iptables >/dev/null 2>&1 || return 0
+  while iptables -w -D FORWARD -j ONRYO-FWD 2>/dev/null; do :; done
+  while iptables -w -t nat -D POSTROUTING -j ONRYO-NAT 2>/dev/null; do :; done
+  iptables -w -F ONRYO-FWD 2>/dev/null || true;  iptables -w -X ONRYO-FWD 2>/dev/null || true
+  iptables -w -t nat -F ONRYO-NAT 2>/dev/null || true; iptables -w -t nat -X ONRYO-NAT 2>/dev/null || true
+}
+
+share_off() {
+  share_clear
+  rm -f "$SYSCTL_FILE"
+}
+
+share_on() {   # share_on <ap-iface>
+  local IFACE="$1" CIDR SUBNET
+  command -v iptables >/dev/null 2>&1 || { log "ERROR: iptables is not installed (apt install iptables) - cannot share internet"; return 1; }
+  CIDR=$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4; exit}')
+  [[ -n "$CIDR" ]] || { log "ERROR: $IFACE has no IPv4 address yet - cannot work out the AP subnet"; return 1; }
+  SUBNET=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$CIDR") \
+    || { log "ERROR: bad address $CIDR"; return 1; }
+  share_clear
+  sysctl -qw net.ipv4.ip_forward=1
+  printf '# Written by Onryo: share the uplink with Wi-Fi AP clients\nnet.ipv4.ip_forward=1\n' > "$SYSCTL_FILE"
+  iptables -w -N ONRYO-FWD
+  # AP clients must never reach the host's containers
+  iptables -w -A ONRYO-FWD -i "$IFACE" -o docker0 -j DROP
+  iptables -w -A ONRYO-FWD -i "$IFACE" -o 'br-+'  -j DROP
+  iptables -w -A ONRYO-FWD -i "$IFACE" ! -o "$IFACE" -j ACCEPT
+  iptables -w -A ONRYO-FWD -o "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  iptables -w -I FORWARD 1 -j ONRYO-FWD
+  iptables -w -t nat -N ONRYO-NAT
+  iptables -w -t nat -A ONRYO-NAT -s "$SUBNET" ! -o "$IFACE" -j MASQUERADE
+  iptables -w -t nat -I POSTROUTING 1 -j ONRYO-NAT
+  log "ap-share on: $SUBNET ($IFACE) is NATed out through whatever interface holds the default route"
+}
+
 ACTION="${1:-}"
 shift || true
 
@@ -139,7 +184,22 @@ case "$ACTION" in
     [[ "$IFACE" =~ ^[a-zA-Z0-9_]+$ ]] || { log "DENIED: bad iface $IFACE"; exit 1; }
     log "ap-teardown $IFACE"
     systemctl stop onryo-hostapd onryo-dnsmasq 2>/dev/null || true
+    share_off || true
     ip addr flush dev "$IFACE" 2>/dev/null || true
+    ;;
+
+  ap-share)
+    # ap-share on <iface> | ap-share off
+    # Give AP clients internet through the uplink (NAT + forwarding), or remove it.
+    case "${1:-}" in
+      on)
+        IFACE="${2:-}"
+        [[ "$IFACE" =~ ^[a-zA-Z0-9_]+$ ]] || { log "DENIED: bad iface $IFACE"; exit 1; }
+        share_on "$IFACE" || exit 1
+        ;;
+      off) log "ap-share off"; share_off ;;
+      *)   log "DENIED: ap-share ${1:-}"; exit 1 ;;
+    esac
     ;;
 
   ap-start-daemons)

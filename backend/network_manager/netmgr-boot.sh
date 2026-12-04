@@ -36,6 +36,10 @@ WIFI_FILE="/etc/onryo/wifi-networks.json"
 if [[ "${1:-}" == "stop" ]]; then
   log "Stopping Onryo AP daemons"
   systemctl stop onryo-dnsmasq.service onryo-hostapd.service 2>&1 | tee -a "$LOG" || true
+  # remove the AP's internet-sharing (NAT) rules; netmgr re-adds them when it starts the AP
+  for H in /opt/onryo/backend/privileged_helper/helper.sh "$(dirname "$0")/../privileged_helper/helper.sh"; do
+    [[ -x "$H" ]] && { "$H" ap-share off 2>&1 | tee -a "$LOG" || true; break; }
+  done
   if [[ -f "$ROLES_FILE" ]]; then
     python3 - <<'PYSTOP' 2>&1 | tee -a "$LOG" || true
 import json, pathlib, subprocess
