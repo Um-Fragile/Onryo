@@ -209,75 +209,22 @@ pt_filter() {         # validated BPF filter from the config ('' = capture every
   printf '%s' "$F"
 }
 
-pt_dhcp_client() {   # which DHCP client is installed: dhclient | dhcpcd | udhcpc | none
-  local c
-  for c in dhclient dhcpcd udhcpc; do command -v "$c" >/dev/null 2>&1 && { echo "$c"; return 0; }; done
-  echo none
-}
-
-pt_write_dhclient_script() {
-  local S="$PT_RUN/onryo-pt-dhclient-script"
-  cat > "$S" <<'DHS'
-#!/bin/bash
-# Onryo pentest uplink: DHCP hook for dhclient, dhcpcd AND udhcpc. It runs INSIDE the pentest namespace
-# and only configures that namespace. It never touches the host's resolv.conf / resolved / NetworkManager.
-NSETC="__NSETC__"
-EV="${reason:-$1}"                      # dhclient/dhcpcd: $reason   udhcpc: first argument
-IP="${new_ip_address:-$ip}"
-MASK="${new_subnet_mask:-$subnet}"
-CIDR="$new_subnet_cidr"
-RT="${new_routers:-$router}"
-DNS="${new_domain_name_servers:-$dns}"
-V4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
-case "$EV" in
-  BOUND|RENEW|REBIND|REBOOT|bound|renew)
-    [[ "$IP" =~ $V4 ]] || exit 0
-    PFX=24
-    if [[ "$CIDR" =~ ^[0-9]{1,2}$ ]]; then PFX=$CIDR
-    elif [[ "$MASK" =~ $V4 ]]; then
-      PFX=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_network("0.0.0.0/"+sys.argv[1]).prefixlen)' "$MASK" 2>/dev/null || echo 24)
-    fi
-    ip -4 addr replace "$IP/$PFX" dev "$interface"
-    for r in $RT; do
-      [[ "$r" =~ $V4 ]] && { ip route replace default via "$r" dev "$interface"; break; }
-    done
-    mkdir -p "$NSETC"
-    : > "$NSETC/resolv.conf.new"
-    for d in $DNS; do
-      [[ "$d" =~ $V4 ]] && echo "nameserver $d" >> "$NSETC/resolv.conf.new"
-    done
-    mv -f "$NSETC/resolv.conf.new" "$NSETC/resolv.conf"
-    ;;
-  EXPIRE|FAIL|RELEASE|STOP|deconfig|leasefail|nak)
-    ip -4 addr flush dev "$interface" scope global 2>/dev/null
-    ip route flush dev "$interface" 2>/dev/null
-    ;;
-esac
-exit 0
-DHS
-  sed -i "s#__NSETC__#$PT_NSETC#" "$S"
-  chmod 700 "$S"
-  printf '%s' "$S"
-}
-
-# pt_run_dhcp <iface>: run whichever DHCP client exists, inside the namespace, with our own hook script
-pt_run_dhcp() {
-  local IFACE="$1" CLIENT DS PID="$PT_RUN/onryo-pt-dhclient.pid"
-  CLIENT=$(pt_dhcp_client)
-  DS=$(pt_write_dhclient_script)
-  case "$CLIENT" in
-    dhclient)
-      timeout 45 ip netns exec "$PT_NS" dhclient -1 -q -pf "$PID" -lf "$PT_RUN/onryo-pt-dhclient.leases" -sf "$DS" "$IFACE" >/dev/null 2>&1 || true ;;
-    dhcpcd)
-      timeout 45 ip netns exec "$PT_NS" dhcpcd -4 -q -w -c "$DS" "$IFACE" >/dev/null 2>&1 || true ;;
-    udhcpc)
-      timeout 45 ip netns exec "$PT_NS" udhcpc -i "$IFACE" -t 8 -T 3 -s "$DS" -p "$PID" >/dev/null 2>&1 || true ;;
-    *)
-      log "WARN: no DHCP client is installed (dhcpcd-base, udhcpc or isc-dhcp-client) - set a static address, or: sudo apt install dhcpcd-base"
-      return 1 ;;
-  esac
-  printf '%s' "$CLIENT" > "$PT_RUN/onryo-pt-dhcp-client"
-  return 0
+# Strip every uplink function from an adapter: it must not keep an address, a route, a DHCP lease, a
+# Wi-Fi association, a bridge port, a NetworkManager profile or an IPv6 address.
+pt_strip_uplink() {   # <iface>
+  local I="$1"
+  nmcli device set "$I" managed no 2>/dev/null || true
+  nmcli device disconnect "$I" 2>/dev/null || true
+  # supplicants / DHCP clients that were started for THIS interface only (the pattern needs the exact name)
+  for P in wpa_supplicant dhclient dhcpcd udhcpc; do
+    pkill -f -- "$P .*(^| )$I( |\$)" 2>/dev/null || true
+  done
+  ip link set "$I" nomaster 2>/dev/null || true
+  ip link set "$I" down 2>/dev/null || true
+  ip -4 addr flush dev "$I" 2>/dev/null || true
+  ip -6 addr flush dev "$I" 2>/dev/null || true
+  ip route flush dev "$I" 2>/dev/null || true
+  sysctl -qw "net.ipv6.conf.${I//./\/}.disable_ipv6=1" 2>/dev/null || true
 }
 
 # pt_teardown: best-effort, idempotent; always leaves the adapter back in the host namespace
@@ -304,6 +251,7 @@ pt_teardown() {
       if [[ -n "$IFACE" && -d "/sys/class/net/$IFACE" ]]; then
         ip link set "$IFACE" down 2>/dev/null || true
         iw dev "$IFACE" set type managed 2>/dev/null || true
+        sysctl -qw "net.ipv6.conf.${IFACE//./\/}.disable_ipv6=0" 2>/dev/null || true
         ip link set "$IFACE" up 2>/dev/null || true
       fi
       ;;
@@ -380,6 +328,10 @@ case "$ACTION" in
     [[ "$IFACE" != "$BRIDGE" ]] || { log "ERROR: cannot add a bridge to itself"; exit 1; }
     [[ -d "/sys/class/net/$IFACE" ]] || { log "ERROR: interface $IFACE does not exist (is the adapter plugged in / its driver loaded?)"; exit 1; }
     log "bridge-add $IFACE -> $BRIDGE"
+    if role_is "$(<"/sys/class/net/$IFACE/address")" pentest; then
+      log "ERROR: $IFACE is the pentest adapter. It is stripped of every uplink function and cannot be bridged."
+      exit 1
+    fi
     # The Onryo AP is routed: its address and DHCP server live on this very interface. Making it a bridge
     # port flushes that address, so clients would join the Wi-Fi but never get an IP.
     if ! ap_conf_has_bridge && { [[ "$(sed -n 's/^interface=//p' "${ONRYO_HOSTAPD_CONF:-${ONRYO_ETC:-/etc/onryo}/hostapd-ap.conf}" 2>/dev/null | head -1)" == "$IFACE" ]] \
@@ -661,84 +613,28 @@ EOF
 
   # --- input lockout -------------------------------------------------------
   pentest-up)
-    # pentest-up <iface> <join|monitor>   (settings come from /etc/onryo/pentest-uplink.json)
-    IFACE="${1:-}"; MODE="${2:-}"
+    # pentest-up <iface> [monitor]   (settings come from /etc/onryo/pentest-uplink.json)
+    # Monitor mode is the only mode: the adapter is stripped of every uplink function, then listens.
+    IFACE="${1:-}"
     [[ "$IFACE" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || { log "DENIED: bad iface"; exit 1; }
-    [[ "$MODE" == join || "$MODE" == monitor ]] || { log "DENIED: bad pentest mode"; exit 1; }
-    [[ -f "$PT_STATE" ]] && { log "ERROR: pentest is already up ($(pt_state mode) on $(pt_state iface)) - bring it down first"; exit 1; }
+    [[ -f "$PT_STATE" ]] && { log "ERROR: pentest is already on ($(pt_state iface)) - switch it off first"; exit 1; }
     [[ -d "/sys/class/net/$IFACE" ]] || { log "ERROR: interface $IFACE does not exist (is the adapter plugged in / its driver loaded?)"; exit 1; }
     MAC=$(<"/sys/class/net/$IFACE/address")
     pt_role_ok "$MAC" || { log "DENIED: $IFACE ($MAC) does not have the 'pentest' role - the AP, uplink and client adapters are never touched"; exit 1; }
-    log "pentest-up $IFACE $MODE"
-    nmcli device set "$IFACE" managed no 2>/dev/null || true
+    [[ -d "/sys/class/net/$IFACE/wireless" || -d "/sys/class/net/$IFACE/phy80211" ]] || { log "ERROR: $IFACE is not a Wi-Fi adapter - monitor mode needs Wi-Fi"; exit 1; }
+    CHAN=$(pt_cfg channel 0); WIDTH=$(pt_cfg width HT20)
+    [[ "$CHAN" =~ ^[0-9]{1,3}$ ]] || { log "DENIED: bad channel"; exit 1; }
+    [[ "$WIDTH" =~ ^(NOHT|HT20|HT40\+|HT40-|80MHz)$ ]] || { log "DENIED: bad channel width"; exit 1; }
+    log "pentest-up $IFACE (monitor)"
     rfkill unblock wifi 2>/dev/null || true
-    WIRELESS=0; [[ -d "/sys/class/net/$IFACE/wireless" || -d "/sys/class/net/$IFACE/phy80211" ]] && WIRELESS=1
-
-    if [[ "$MODE" == monitor ]]; then
-      [[ $WIRELESS -eq 1 ]] || { log "ERROR: $IFACE is not a Wi-Fi adapter - monitor mode needs Wi-Fi"; exit 1; }
-      CHAN=$(pt_cfg channel 0); WIDTH=$(pt_cfg width HT20)
-      [[ "$CHAN" =~ ^[0-9]{1,3}$ ]] || { log "DENIED: bad channel"; exit 1; }
-      [[ "$WIDTH" =~ ^(NOHT|HT20|HT40\+|HT40-|80MHz)$ ]] || { log "DENIED: bad channel width"; exit 1; }
-      ip link set "$IFACE" down
-      iw dev "$IFACE" set type monitor || { log "ERROR: $IFACE could not be put into monitor mode (the driver may not support it)"; ip link set "$IFACE" up 2>/dev/null || true; exit 1; }
-      ip link set "$IFACE" up
-      if [[ "$CHAN" != 0 ]]; then
-        iw dev "$IFACE" set channel "$CHAN" "$WIDTH" 2>/dev/null || log "WARN: could not set channel $CHAN $WIDTH (not allowed by the regulatory domain or the driver); capturing on the current channel"
-      fi
-      printf 'mode=monitor\niface=%s\nmac=%s\n' "$IFACE" "$MAC" > "$PT_STATE"
-      log "pentest: $IFACE is in monitor mode (passive; nothing is transmitted)"
-      exit 0
+    pt_strip_uplink "$IFACE"
+    iw dev "$IFACE" set type monitor || { log "ERROR: $IFACE could not be put into monitor mode (the driver may not support it)"; ip link set "$IFACE" up 2>/dev/null || true; exit 1; }
+    ip link set "$IFACE" up
+    if [[ "$CHAN" != 0 ]]; then
+      iw dev "$IFACE" set channel "$CHAN" "$WIDTH" 2>/dev/null || log "WARN: could not set channel $CHAN $WIDTH (not allowed by the regulatory domain or the driver); recording on the current channel"
     fi
-
-    # ---- join: own network namespace ----
-    DHCP=$(pt_cfg dhcp 1); SIP=$(pt_cfg static_ip ""); SPFX=$(pt_cfg static_prefix 24); SGW=$(pt_cfg static_gw ""); SDNS=$(pt_cfg static_dns "")
-    if [[ "$DHCP" != 1 ]]; then
-      [[ "$SIP" =~ $PT_IPV4 && "$SPFX" =~ ^[0-9]{1,2}$ && ( -z "$SGW" || "$SGW" =~ $PT_IPV4 ) ]] || { log "DENIED: bad static address settings"; exit 1; }
-      for D in $SDNS; do [[ "$D" =~ $PT_IPV4 ]] || { log "DENIED: bad static DNS server"; exit 1; }; done
-    fi
-    if [[ $WIRELESS -eq 1 ]]; then
-      [[ -f "$PT_WPA" ]] || { log "ERROR: no Wi-Fi settings saved (missing $PT_WPA) - save an SSID first"; exit 1; }
-      PHY=$(iw dev "$IFACE" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}')
-      [[ -n "$PHY" ]] || { log "ERROR: cannot find the radio (phy) of $IFACE"; exit 1; }
-    fi
-    ip netns add "$PT_NS" 2>/dev/null || true
-    mkdir -p "$PT_NSETC"; : > "$PT_NSETC/resolv.conf"        # `ip netns exec` bind-mounts this over /etc/resolv.conf
-    printf 'mode=join\niface=%s\nmac=%s\nphy=%s\n' "$IFACE" "$MAC" "${PHY:-}" > "$PT_STATE"
-    ip netns exec "$PT_NS" ip link set lo up
-    ip netns exec "$PT_NS" sysctl -qw net.ipv4.ip_forward=0 2>/dev/null || true
-    ip link set "$IFACE" down 2>/dev/null || true
-    if [[ $WIRELESS -eq 1 ]]; then
-      iw phy "$PHY" set netns name "$PT_NS" 2>/dev/null || {
-        log "ERROR: the driver of $IFACE does not support moving the radio into a network namespace. Use monitor mode, or an ethernet adapter, for this adapter."
-        pt_teardown; exit 1; }
-    else
-      ip link set "$IFACE" netns "$PT_NS" || { log "ERROR: could not move $IFACE into the pentest namespace"; pt_teardown; exit 1; }
-    fi
-    ip netns exec "$PT_NS" ip link set "$IFACE" up
-    if [[ $WIRELESS -eq 1 ]]; then
-      mkdir -p "$PT_RUN/onryo-pt-wpa"
-      ip netns exec "$PT_NS" wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$PT_WPA" -P "$PT_RUN/onryo-pt-wpa.pid" >/dev/null 2>&1 \
-        || { log "ERROR: wpa_supplicant failed to start on $IFACE"; pt_teardown; exit 1; }
-      OK=0
-      for ((i=0; i<30; i++)); do
-        if wpa_cli -p "$PT_RUN/onryo-pt-wpa" -i "$IFACE" status 2>/dev/null | grep -q '^wpa_state=COMPLETED'; then OK=1; break; fi
-        sleep 1
-      done
-      [[ $OK -eq 1 ]] || { log "ERROR: could not join the Wi-Fi network within 30s (wrong password, out of range, or unsupported security)"; pt_teardown; exit 1; }
-    fi
-    if [[ "$DHCP" == 1 ]]; then
-      if pt_run_dhcp "$IFACE"; then
-        if ! ip netns exec "$PT_NS" ip -4 -o addr show dev "$IFACE" scope global 2>/dev/null | grep -q inet; then
-          log "WARN: connected, but DHCP gave no address within 45s - traffic can still be captured; set a static address if the network has no DHCP"
-        fi
-      fi
-    else
-      ip netns exec "$PT_NS" ip addr replace "$SIP/$SPFX" dev "$IFACE"
-      [[ -n "$SGW" ]] && ip netns exec "$PT_NS" ip route replace default via "$SGW" dev "$IFACE"
-      : > "$PT_NSETC/resolv.conf"
-      for D in $SDNS; do echo "nameserver $D" >> "$PT_NSETC/resolv.conf"; done
-    fi
-    log "pentest: $IFACE joined in namespace $PT_NS (isolated from the main uplink and the AP)"
+    printf 'mode=monitor\niface=%s\nmac=%s\n' "$IFACE" "$MAC" > "$PT_STATE"
+    log "pentest: $IFACE is in monitor mode (passive; no address, no routes, no DHCP, nothing transmitted)"
     ;;
 
   pentest-down)
@@ -749,25 +645,13 @@ EOF
   pentest-status)
     # key=value lines for the API
     if [[ -f "$PT_STATE" ]]; then
-      MODE=$(pt_state mode); IFACE=$(pt_state iface)
-      echo "up=1"; echo "mode=$MODE"; echo "iface=$IFACE"
-      if [[ "$MODE" == join ]]; then
-        if [[ -n "$(pt_state phy)" ]]; then
-          ST=$(wpa_cli -p "$PT_RUN/onryo-pt-wpa" -i "$IFACE" status 2>/dev/null | sed -n 's/^wpa_state=//p;s/^ssid=/ssid=/p' | tr '\n' ' ' || true)
-          echo "wifi=${ST}"
-        else
-          echo "wifi=wired"
-        fi
-        echo "addr=$(ip netns exec "$PT_NS" ip -4 -o addr show dev "$IFACE" scope global 2>/dev/null | awk '{print $4; exit}' || true)"
-        echo "gateway=$(ip netns exec "$PT_NS" ip -4 route show default 2>/dev/null | awk '{print $3; exit}' || true)"
-      else
-        echo "channel=$(iw dev "$IFACE" info 2>/dev/null | awk '/channel/{print $2; exit}' || true)"
-      fi
+      IFACE=$(pt_state iface)
+      echo "up=1"; echo "mode=monitor"; echo "iface=$IFACE"
+      echo "channel=$(iw dev "$IFACE" info 2>/dev/null | awk '/channel/{print $2; exit}' || true)"
     else
       echo "up=0"
     fi
     echo "capture=$(systemctl is-active "$PT_UNIT" 2>/dev/null || true)"
-    echo "dhcp_client=$(pt_dhcp_client)"
     echo "tcpdump=$(command -v tcpdump >/dev/null 2>&1 && echo yes || echo no)"
     ;;
 

@@ -192,13 +192,15 @@ The API docs live at http://localhost:8080/docs.
 
 ## Pentest
 
-Sidebar > **Pentest**. Uses the adapter with the `pentest` role and never touches the main
-uplink, the Onryo access point, their routes, DNS, NAT or firewall. Off by default.
+Sidebar > **Pentest**. Switches the adapter with the `pentest` role into passive **monitor mode** and
+strips every uplink function from it: no Wi-Fi connection, IP address, routes, DHCP, bridge port, IPv6
+or NetworkManager profile, and nothing is transmitted. It never touches the main uplink or the Onryo
+access point. Off by default; needs a Wi-Fi adapter whose driver supports monitor mode.
 
-- **Join**: the adapter joins the target network (Wi-Fi or ethernet) inside its own network namespace
-  (`onryo-pt`: own routes, DNS and firewall, IP forwarding off).
-- **Monitor**: passive 802.11 capture (nothing is transmitted).
-- Captures are tcpdump ring buffers in `/var/lib/onryo-captures` (download as .pcap for Wireshark).
-- CLI: `onryo -status` shows it; `onryo -stop` gives the adapter back.
+- Optional channel and width (0 = stay on the adapter's current channel).
+- Recording: tcpdump ring buffers in `/var/lib/onryo-captures` (download as .pcap for Wireshark).
+  The ring size is capped, so a recording can never fill the disk.
+- "Monitor mode off" returns the adapter to managed mode, idle. `onryo -status` shows the state;
+  `onryo -stop` also releases the adapter.
 
 Use it only on networks you own or are explicitly authorised to test.

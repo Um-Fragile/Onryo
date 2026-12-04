@@ -98,7 +98,7 @@ const ROLE_INFO = {
   ap:         {label: 'ap - broadcasts the Onryo Wi-Fi',
                desc: "The adapter that CREATES the Onryo access point (SSID, password and channel are under 'Access point' below). Devices connect to it, get an IP from this server and (if enabled) internet via the uplink. Needs a driver that supports AP mode."},
   pentest:    {label: 'pentest',
-               desc: "Reserved for inspecting traffic WITHOUT touching the main uplink or the access point. NetworkManager leaves it alone. On the Pentest page (sidebar) it can join a network inside its own isolated namespace (own routes, DNS and firewall, nothing forwarded) or capture passively in monitor mode, and record traffic with tcpdump. Switched off until you enable it there."},
+               desc: "Reserved for the Pentest page: the adapter is put in passive monitor mode with every uplink function stripped. NetworkManager leaves it alone. Switch it on under Pentest in the sidebar."},
   unassigned: {label: 'unassigned - not used',
                desc: "Onryo ignores this adapter."}
 };

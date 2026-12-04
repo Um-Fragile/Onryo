@@ -117,9 +117,6 @@ install_optional() {      # install_optional <label> <pkg> [<pkg> ...]  -> insta
   return 1
 }
 install_optional "Packet capture (tcpdump)" tcpdump || true
-# DHCP client for the pentest uplink's isolated namespace. The helper supports dhclient, dhcpcd and
-# udhcpc, so any one of them is enough; a static address works without any of them.
-install_optional "DHCP client for the pentest uplink" dhcpcd-base udhcpc isc-dhcp-client dhcpcd || true
 
 # ---- Wireless adapter drivers (TP-Link Archer T3U/Nano, ALFA AWUS036ACH/AC,
 #      ALFA AWUS036AXM/AXML) -------------------------------------------------
