@@ -11,11 +11,13 @@ Supports:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import os
 import re
 import secrets
+import shutil
 import string
 import subprocess
 import threading
@@ -217,6 +219,162 @@ def render_hostapd_conf(
 # dnsmasq config renderer
 # ---------------------------------------------------------------------------
 
+# AP network settings (the "AP Network" tab): IP/netmask, DHCP pool, lease, DNS, reservations
+DEFAULT_NET: dict[str, Any] = {
+    "ap_ip":              "192.168.42.1",
+    "ap_prefix":          24,
+    "dhcp_enabled":       True,
+    "dhcp_start":         "192.168.42.10",
+    "dhcp_end":           "192.168.42.100",
+    "dhcp_lease":         "24h",
+    "dns_servers":        ["1.1.1.1", "1.0.0.1"],
+    "dns_mode":           "relay",     # relay: clients ask the AP, dnsmasq forwards | direct: clients are told the servers
+    "dns_domain":         "",
+    "dhcp_reservations":  [],          # [{"mac": "aa:bb:..", "ip": "192.168.42.50", "hostname": "printer"}]
+}
+NET_KEYS = tuple(DEFAULT_NET)
+
+_LEASE_RE  = re.compile(r"^(\d{1,4})([mhd])$|^infinite$", re.I)
+_HOST_RE   = re.compile(r"^[A-Za-z0-9]([A-Za-z0-9-]{0,62})$")
+_DOMAIN_RE = re.compile(r"^(?=.{1,253}$)[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*$")
+_MAC_RE    = re.compile(r"^([0-9a-f]{2}:){5}[0-9a-f]{2}$")
+
+
+def validate_net_settings(raw: dict, other_nets=()) -> tuple[dict, list[str]]:
+    """Validate and normalise the AP network settings. Returns (normalised, errors). Anything
+    missing from *raw* takes its default. *other_nets* are the IPv4 networks already used by
+    the server's OTHER interfaces: the AP network must not overlap them (that breaks routing)."""
+    errs: list[str] = []
+    cfg = {k: raw.get(k, DEFAULT_NET[k]) for k in NET_KEYS}
+
+    # --- address / netmask
+    ip = net = None
+    try:
+        ip = ipaddress.IPv4Address(str(cfg["ap_ip"]).strip())
+        prefix = int(cfg["ap_prefix"])
+        if not 16 <= prefix <= 29:
+            errs.append("Netmask must be between /16 (255.255.0.0) and /29 (255.255.255.248).")
+        else:
+            net = ipaddress.ip_network(f"{ip}/{prefix}", strict=False)
+            if ip in (net.network_address, net.broadcast_address):
+                errs.append("The AP IP cannot be the network or broadcast address of its subnet.")
+            if not ip.is_private:
+                errs.append("The AP IP must be a private address (10.x, 172.16-31.x or 192.168.x).")
+            cfg["ap_ip"], cfg["ap_prefix"] = str(ip), prefix
+    except (ValueError, TypeError):
+        errs.append(f"AP IP address is not a valid IPv4 address: {cfg['ap_ip']!r}")
+
+    if net is not None:
+        for other in other_nets:
+            if net.overlaps(other):
+                errs.append(f"The AP network {net} overlaps {other}, which is already used by another interface "
+                            f"of this server - pick a different range (e.g. 10.77.0.0/24).")
+                break
+
+    # --- DHCP
+    cfg["dhcp_enabled"] = bool(cfg["dhcp_enabled"])
+    if cfg["dhcp_enabled"] and net is not None:
+        try:
+            lo, hi = ipaddress.IPv4Address(str(cfg["dhcp_start"]).strip()), ipaddress.IPv4Address(str(cfg["dhcp_end"]).strip())
+            if lo not in net or hi not in net:
+                errs.append(f"The DHCP pool {lo} - {hi} must be inside the AP network {net}.")
+            elif lo in (net.network_address, net.broadcast_address) or hi in (net.network_address, net.broadcast_address):
+                errs.append("The DHCP pool cannot include the network or broadcast address.")
+            elif lo > hi:
+                errs.append("The DHCP pool start must not be after its end.")
+            elif ip is not None and lo <= ip <= hi:
+                errs.append(f"The AP's own address {ip} must be outside the DHCP pool.")
+            else:
+                cfg["dhcp_start"], cfg["dhcp_end"] = str(lo), str(hi)
+        except ValueError:
+            errs.append("DHCP pool start/end must be valid IPv4 addresses.")
+    lease = str(cfg["dhcp_lease"]).strip().lower()
+    m = _LEASE_RE.match(lease)
+    if not m:
+        errs.append("Lease time must look like 30m, 12h, 1d or 'infinite'.")
+    elif m.group(1) and int(m.group(1)) * {"m": 1, "h": 60, "d": 1440}[m.group(2)] < 2:
+        errs.append("Lease time must be at least 2 minutes.")
+    else:
+        cfg["dhcp_lease"] = lease
+
+    # --- DNS
+    servers = cfg["dns_servers"]
+    if isinstance(servers, str):
+        servers = [x for x in re.split(r"[,\s]+", servers) if x]
+    good = []
+    try:
+        for x in servers:
+            a_ = ipaddress.IPv4Address(str(x).strip())
+            if ip is not None and a_ == ip:
+                errs.append("A DNS server cannot be the AP's own address (that would loop).")
+            good.append(str(a_))
+    except ValueError:
+        errs.append(f"DNS servers must be IPv4 addresses (got {servers!r}).")
+    if not good and not errs:
+        errs.append("Enter at least one DNS server.")
+    if len(good) > 4:
+        errs.append("At most 4 DNS servers.")
+    cfg["dns_servers"] = good
+    if cfg["dns_mode"] not in ("relay", "direct"):
+        errs.append("DNS mode must be 'relay' or 'direct'.")
+    elif cfg["dns_mode"] == "direct" and any(ipaddress.IPv4Address(g).is_loopback for g in good):
+        errs.append("A loopback DNS server (127.x) only works in 'relay' mode: AP clients cannot reach it directly.")
+    dom = str(cfg["dns_domain"] or "").strip().lower().strip(".")
+    if dom and not _DOMAIN_RE.match(dom):
+        errs.append(f"Local domain {dom!r} is not a valid domain name.")
+    cfg["dns_domain"] = dom
+
+    # --- reservations
+    out, macs, ips = [], set(), set()
+    res = cfg["dhcp_reservations"] or []
+    if len(res) > 64:
+        errs.append("At most 64 DHCP reservations.")
+    for i, r in enumerate(res[:64], 1):
+        mac = str(r.get("mac", "")).strip().lower().replace("-", ":")
+        rip = str(r.get("ip", "")).strip()
+        host = str(r.get("hostname", "") or "").strip()
+        if not mac and not rip and not host:
+            continue
+        if not _MAC_RE.match(mac):
+            errs.append(f"Reservation {i}: bad MAC address {mac!r} (use aa:bb:cc:dd:ee:ff).")
+            continue
+        try:
+            addr = ipaddress.IPv4Address(rip)
+        except ValueError:
+            errs.append(f"Reservation {i}: bad IP address {rip!r}.")
+            continue
+        if net is not None and (addr not in net or addr in (net.network_address, net.broadcast_address)):
+            errs.append(f"Reservation {i}: {addr} is not a usable address in {net}.")
+        elif ip is not None and addr == ip:
+            errs.append(f"Reservation {i}: {addr} is the AP's own address.")
+        if mac in macs or str(addr) in ips:
+            errs.append(f"Reservation {i}: duplicate MAC or IP.")
+        if host and not _HOST_RE.match(host):
+            errs.append(f"Reservation {i}: bad hostname {host!r}.")
+            host = ""
+        macs.add(mac); ips.add(str(addr))
+        out.append({"mac": mac, "ip": str(addr), "hostname": host})
+    cfg["dhcp_reservations"] = out
+    return cfg, errs
+
+
+def _other_ipv4_nets(ap_iface: str | None) -> list:
+    """IPv4 networks configured on every interface except the AP's and loopback."""
+    nets = []
+    try:
+        out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=5).stdout
+    except Exception:
+        return nets
+    for ln in out.splitlines():
+        p = ln.split()
+        if len(p) >= 4 and p[1] != "lo" and p[1] != ap_iface:
+            try:
+                nets.append(ipaddress.ip_interface(p[3]).network)
+            except ValueError:
+                pass
+    return nets
+
+
 def render_dnsmasq_conf(
     iface:      str,
     dhcp_start: str = "192.168.42.10",
@@ -225,20 +383,38 @@ def render_dnsmasq_conf(
     dhcp_lease: str = "24h",
     router_ip:  str = "192.168.42.1",
     dns_server: str = "1.1.1.1",
+    *,
+    dns_servers: list[str] | None = None,
+    dns_mode:    str = "relay",
+    dns_domain:  str = "",
+    dhcp_enabled: bool = True,
+    reservations: list[dict] | None = None,
 ) -> str:
-    return (
-        f"interface={iface}\n"
-        f"except-interface=lo\n"
-        f"bind-interfaces\n"
-        f"no-resolv\n"
-        f"dhcp-leasefile=/var/lib/misc/dnsmasq.leases\n"
-        f"server={dns_server}\n"
-        f"domain-needed\n"
-        f"bogus-priv\n"
-        f"dhcp-range={dhcp_start},{dhcp_end},{dhcp_mask},{dhcp_lease}\n"
-        f"dhcp-option=3,{router_ip}\n"
-        f"dhcp-option=6,{dns_server}\n"
-    )
+    servers = dns_servers or [dns_server]
+    lines = [
+        f"interface={iface}",
+        "except-interface=lo",
+        "bind-interfaces",
+        "no-resolv",
+        "dhcp-leasefile=/var/lib/misc/dnsmasq.leases",
+        "domain-needed",
+        "bogus-priv",
+    ]
+    lines += [f"server={s}" for s in servers]
+    if dns_domain:
+        lines += [f"domain={dns_domain}", f"local=/{dns_domain}/", "expand-hosts"]
+    if dhcp_enabled:
+        lines += [
+            "dhcp-authoritative",
+            f"dhcp-range={dhcp_start},{dhcp_end},{dhcp_mask},{dhcp_lease}",
+            f"dhcp-option=3,{router_ip}",
+            # relay: the clients ask the AP (dnsmasq forwards, works with private/loopback upstreams
+            # and with AP client isolation); direct: they are told the upstream servers themselves
+            f"dhcp-option=6,{router_ip if dns_mode == 'relay' else ','.join(servers)}",
+        ]
+        for r in (reservations or []):
+            lines.append(f"dhcp-host={r['mac']},{r['ip']}" + (f",{r['hostname']}" if r.get("hostname") else ""))
+    return "\n".join(lines) + "\n"
 
 
 # ---------------------------------------------------------------------------
@@ -431,10 +607,7 @@ class APManager:
         return None
 
     def get_config(self) -> dict[str, Any]:
-        cfg_file = _ETC / "ap-config.json"
-        if cfg_file.exists():
-            return json.loads(cfg_file.read_text())
-        return {
+        defaults: dict[str, Any] = {
             "ssid":               "OnryoAP",
             "password":           "onryo1234",
             "channel":            6,
@@ -442,15 +615,19 @@ class APManager:
             "width":              20,
             "ieee80211ac":        True,
             "country":            "US",
-            "ap_ip":              "192.168.42.1",
-            "dhcp_start":         "192.168.42.10",
-            "dhcp_end":           "192.168.42.100",
             "ap_fallback":        True,
             "share_internet":     True,
+            "isolate_ap_clients": True,
+            "ap_allow_gui":       False,
             "channel_hop":        False,
             "channel_hop_interval": 30,
             "channel_hop_list":   [],
+            **json.loads(json.dumps(DEFAULT_NET)),
         }
+        cfg_file = _ETC / "ap-config.json"
+        if cfg_file.exists():
+            defaults.update(json.loads(cfg_file.read_text()))
+        return defaults
 
     def save_config(self, cfg: dict) -> None:
         """Persist *cfg* MERGED over what is on disk. The GUI form does not send
@@ -472,7 +649,7 @@ class APManager:
         ap_ip = cfg.get("ap_ip", "192.168.42.1")
         try:
             write_configs(iface, cfg)
-            ok, msg = _helper("ap-setup", iface, f"{ap_ip}/24")
+            ok, msg = _helper("ap-setup", iface, f"{ap_ip}/{int(cfg.get('ap_prefix', 24))}")
             if not ok:
                 return False, f"ap-setup failed: {msg}"
             ok, msg = _helper("ap-start-daemons")
@@ -504,18 +681,67 @@ class APManager:
         except Exception as exc:
             return False, str(exc)
 
+    @staticmethod
+    def _gui_port() -> int:
+        try:
+            return int(os.environ.get("ONRYO_PORT", "8080"))
+        except ValueError:
+            return 8080
+
+    def get_net_settings(self) -> dict[str, Any]:
+        cfg = self.get_config()
+        return {k: cfg[k] for k in NET_KEYS}
+
+    def save_net_settings(self, raw: dict, apply: bool = False) -> tuple[bool, str, dict]:
+        """Validate, test with dnsmasq itself, persist and (optionally) apply the AP network
+        settings. Returns (ok, message, normalised settings)."""
+        iface = self._iface()
+        net, errs = validate_net_settings(raw, _other_ipv4_nets(iface))
+        if errs:
+            return False, " ".join(errs), net
+        # ask the real dnsmasq to parse the config before it can break a running AP
+        dm = shutil.which("dnsmasq") or ("/usr/sbin/dnsmasq" if Path("/usr/sbin/dnsmasq").exists() else None)
+        if dm:
+            import tempfile
+            conf = render_dnsmasq_conf(
+                iface, net["dhcp_start"], net["dhcp_end"], str(ipaddress.ip_network(f"{net['ap_ip']}/{net['ap_prefix']}", strict=False).netmask),
+                net["dhcp_lease"], net["ap_ip"], dns_servers=net["dns_servers"], dns_mode=net["dns_mode"],
+                dns_domain=net["dns_domain"], dhcp_enabled=net["dhcp_enabled"], reservations=net["dhcp_reservations"])
+            with tempfile.NamedTemporaryFile("w", suffix=".conf", delete=False) as fh:
+                fh.write(conf)
+                tmp = fh.name
+            try:
+                r = subprocess.run([dm, "--test", f"--conf-file={tmp}"], capture_output=True, text=True, timeout=10)
+                if r.returncode != 0:
+                    return False, "dnsmasq rejected these settings: " + (r.stderr.strip().splitlines() or ["?"])[-1], net
+            finally:
+                os.unlink(tmp)
+        self.save_config(net)
+        if not apply:
+            return True, "Saved. Restart the AP (or use Save & apply) to make it take effect.", net
+        running = subprocess.run(["systemctl", "is-active", "--quiet", "onryo-hostapd"]).returncode == 0
+        if not running:
+            return True, "Saved. The AP is not running; the settings are used the next time it starts.", net
+        ok, msg = self.start()
+        return ok, ("Saved and applied: " + msg) if ok else ("Saved, but restarting the AP failed: " + msg), net
+
     def _apply_sharing(self, iface: str, cfg: dict) -> str:
-        """Turn internet sharing (NAT from the AP subnet out through whatever link has the
-        default route) on or off according to cfg['share_internet']. Never fails the AP:
-        returns a note for the status message."""
-        if cfg.get("share_internet", True):
-            ok, msg = _helper("ap-share", "on", iface)
-            if ok:
-                return " + internet sharing on"
-            logger.warning("Internet sharing could not be enabled: %s", msg)
-            return " (WARNING: internet sharing failed: " + ((msg.strip().splitlines() or ["?"])[-1]) + ")"
-        _helper("ap-share", "off")
-        return " (internet sharing is off)"
+        """Apply the AP firewall: internet sharing (NAT out through whatever link has the
+        default route) and client isolation (AP clients can reach only each other and the
+        public internet - not this server, its LAN, ethernet devices or Docker). Never fails
+        the AP: returns a note for the status message."""
+        share   = bool(cfg.get("share_internet", True))
+        isolate = bool(cfg.get("isolate_ap_clients", True))
+        gui     = self._gui_port() if (isolate and cfg.get("ap_allow_gui", False)) else 0
+        if not share and not isolate:
+            _helper("ap-share", "off")
+            return " (internet sharing and client isolation are both off)"
+        ok, msg = _helper("ap-share", "on", iface, "1" if share else "0", "1" if isolate else "0", str(gui))
+        if ok:
+            return (" + internet sharing " + ("on" if share else "off")
+                    + ", clients " + ("isolated from the server/LAN" if isolate else "NOT isolated"))
+        logger.warning("AP firewall could not be applied: %s", msg)
+        return " (WARNING: AP firewall failed: " + ((msg.strip().splitlines() or ["?"])[-1]) + ")"
 
     def apply_sharing(self) -> tuple[bool, str]:
         """Re-apply the share_internet setting to a running AP (called when it is toggled
@@ -625,10 +851,21 @@ def write_configs(iface: str, cfg: dict) -> None:
     )
     _write_private(_HOSTAPD_CONF, hostapd_conf)
 
+    net, errs = validate_net_settings(cfg)
+    if errs:
+        logger.warning("AP network settings invalid (%s) - using the defaults", " ".join(errs))
+        net, _ = validate_net_settings({})
     dnsmasq_conf = render_dnsmasq_conf(
-        iface      = iface,
-        router_ip  = cfg.get("ap_ip", "192.168.42.1"),
-        dhcp_start = cfg.get("dhcp_start", "192.168.42.10"),
-        dhcp_end   = cfg.get("dhcp_end",   "192.168.42.100"),
+        iface        = iface,
+        dhcp_start   = net["dhcp_start"],
+        dhcp_end     = net["dhcp_end"],
+        dhcp_mask    = str(ipaddress.ip_network(f"{net['ap_ip']}/{net['ap_prefix']}", strict=False).netmask),
+        dhcp_lease   = net["dhcp_lease"],
+        router_ip    = net["ap_ip"],
+        dns_servers  = net["dns_servers"],
+        dns_mode     = net["dns_mode"],
+        dns_domain   = net["dns_domain"],
+        dhcp_enabled = net["dhcp_enabled"],
+        reservations = net["dhcp_reservations"],
     )
     _write_private(_DNSMASQ_CONF, dnsmasq_conf)

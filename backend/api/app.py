@@ -33,7 +33,7 @@ from network_manager.network_manager import (
     discover_adapters, discover_and_autofill, set_friendly_name,
     detect_missing_drivers,
 )
-from network_manager.ap_manager import APManager
+from network_manager.ap_manager import APManager, DEFAULT_NET
 from docker_manager.docker_manager import (
     list_containers, start_container, stop_container,
     restart_container, remove_container, container_logs, pull_image, list_images,
@@ -819,14 +819,26 @@ class APConfigBody(BaseModel):
     width: int = 20            # 20 | 40 | 80
     ieee80211ac: bool = True   # enable VHT on 5 GHz
     country: str = "US"
-    ap_ip: str = "192.168.42.1"
-    dhcp_start: str = "192.168.42.10"
-    dhcp_end: str = "192.168.42.100"
     ap_fallback: bool = True   # retry with 2.4 GHz ch6 HT20 if the configured radio settings fail
     share_internet: bool = True   # NAT AP clients out through the uplink (default route)
+    isolate_ap_clients: bool = True   # AP clients: only each other + the public internet (no server/LAN/Docker)
+    ap_allow_gui: bool = False        # when isolating, still let AP clients reach the Onryo web GUI port
     channel_hop: bool = False
     channel_hop_interval: int = 30
     channel_hop_list: list[int] = []
+
+class APNetBody(BaseModel):
+    ap_ip: str = "192.168.42.1"
+    ap_prefix: int = 24
+    dhcp_enabled: bool = True
+    dhcp_start: str = "192.168.42.10"
+    dhcp_end: str = "192.168.42.100"
+    dhcp_lease: str = "24h"
+    dns_servers: list[str] = ["1.1.1.1", "1.0.0.1"]
+    dns_mode: str = "relay"
+    dns_domain: str = ""
+    dhcp_reservations: list[dict] = []
+    apply: bool = False        # also restart a running AP so the change takes effect now
 
 class ChannelHopBody(BaseModel):
     channel_list: list[int] = []
@@ -839,7 +851,7 @@ async def api_ap_get(_token: str = Depends(require_auth)):
 @app.post("/api/network/ap")
 async def api_ap_save(body: APConfigBody, _token: str = Depends(require_auth)):
     try:
-        _ap.save_config(body.dict())
+        _ap.save_config(body.dict(exclude_unset=True))   # only the fields the form sent
     except OSError as exc:
         raise HTTPException(500, f"Could not save AP config: {exc}")
     # apply the sharing toggle to a running AP right away (harmless if the AP is down)
@@ -848,6 +860,19 @@ async def api_ap_save(body: APConfigBody, _token: str = Depends(require_auth)):
     except Exception:
         pass
     return {"ok": True}
+
+@app.get("/api/network/ap/network")
+async def api_ap_net_get(_token: str = Depends(require_auth)):
+    return {"settings": _ap.get_net_settings(), "defaults": DEFAULT_NET}
+
+@app.post("/api/network/ap/network")
+async def api_ap_net_save(body: APNetBody, _token: str = Depends(require_auth)):
+    data = body.dict()
+    apply = data.pop("apply", False)
+    ok, msg, settings = _ap.save_net_settings(data, apply=apply)
+    if not ok:
+        raise HTTPException(400, msg)
+    return {"ok": True, "message": msg, "settings": settings}
 
 @app.post("/api/network/ap/start")
 async def api_ap_start(_token: str = Depends(require_auth)):

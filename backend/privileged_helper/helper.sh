@@ -11,20 +11,39 @@ mkdir -p "$(dirname "$LOGFILE")"
 log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [helper] $*" | tee -a "$LOGFILE" >&2; }
 
 
-# ---- internet sharing for the AP (NAT) -------------------------------------
-# Own iptables chains (ONRYO-FWD / ONRYO-NAT) so Docker's and the admin's rules are never
-# touched and everything can be removed cleanly. The rules are keyed on the AP interface and
-# its subnet only (NOT on a named uplink): traffic leaving through ANY other interface is
-# NATed, so it follows whichever link currently has the default route (Wi-Fi uplink,
-# ethernet, ...) with no re-configuration. No default route = no internet, nothing leaks.
+# ---- AP firewall: internet sharing (NAT) + client isolation -----------------------
+# Own chains (ONRYO-FWD / -IN / -OUT, ONRYO-NAT) in iptables and ip6tables, so Docker's and
+# the admin's rules are never touched and everything removes cleanly. Rules are keyed on the
+# AP interface (not on a named uplink), so they follow whichever link has the default route.
+#
+#   SHARE   1 = NAT AP clients out through every other interface (the uplink)
+#   ISOLATE 1 = AP clients may talk to each other (hostapd relays that at layer 2) and reach
+#               the PUBLIC internet - nothing else:
+#                 * forwarding to private/link-local/CGNAT/multicast destinations is dropped,
+#                   so the uplink's LAN, ethernet devices and Docker networks are unreachable
+#                 * INPUT from the AP is dropped except DHCP, DNS (on the AP address) and,
+#                   optionally, the Onryo web GUI port
+#                 * OUTPUT to the AP is dropped except DHCP/DNS replies, so the server does not
+#                   leak its own traffic (mDNS, SSDP, NetBIOS, ...) to AP clients
+#                 * IPv6 to/from the AP is dropped entirely
+#   GUIPORT   TCP port the AP clients may reach on the server (0 = none)
 SYSCTL_FILE="${ONRYO_SYSCTL_FILE:-/etc/sysctl.d/99-onryo-ap.conf}"
+PRIVATE_NETS="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 169.254.0.0/16 100.64.0.0/10 127.0.0.0/8 224.0.0.0/4 240.0.0.0/4 0.0.0.0/8"
+
+_fw_tools() { command -v iptables >/dev/null 2>&1 && echo iptables; command -v ip6tables >/dev/null 2>&1 && echo ip6tables; true; }
 
 share_clear() {
-  command -v iptables >/dev/null 2>&1 || return 0
-  while iptables -w -D FORWARD -j ONRYO-FWD 2>/dev/null; do :; done
-  while iptables -w -t nat -D POSTROUTING -j ONRYO-NAT 2>/dev/null; do :; done
-  iptables -w -F ONRYO-FWD 2>/dev/null || true;  iptables -w -X ONRYO-FWD 2>/dev/null || true
-  iptables -w -t nat -F ONRYO-NAT 2>/dev/null || true; iptables -w -t nat -X ONRYO-NAT 2>/dev/null || true
+  local T
+  for T in $(_fw_tools); do
+    while $T -w -D FORWARD -j ONRYO-FWD 2>/dev/null; do :; done
+    while $T -w -D INPUT   -j ONRYO-IN  2>/dev/null; do :; done
+    while $T -w -D OUTPUT  -j ONRYO-OUT 2>/dev/null; do :; done
+    for C in ONRYO-FWD ONRYO-IN ONRYO-OUT; do $T -w -F $C 2>/dev/null || true; $T -w -X $C 2>/dev/null || true; done
+  done
+  if command -v iptables >/dev/null 2>&1; then
+    while iptables -w -t nat -D POSTROUTING -j ONRYO-NAT 2>/dev/null; do :; done
+    iptables -w -t nat -F ONRYO-NAT 2>/dev/null || true; iptables -w -t nat -X ONRYO-NAT 2>/dev/null || true
+  fi
 }
 
 share_off() {
@@ -32,27 +51,71 @@ share_off() {
   rm -f "$SYSCTL_FILE"
 }
 
-share_on() {   # share_on <ap-iface>
-  local IFACE="$1" CIDR SUBNET
-  command -v iptables >/dev/null 2>&1 || { log "ERROR: iptables is not installed (apt install iptables) - cannot share internet"; return 1; }
+# share_on <ap-iface> <share 0|1> <isolate 0|1> <gui-port|0>
+share_on() {
+  local IFACE="$1" SHARE="${2:-1}" ISOLATE="${3:-1}" GUI="${4:-0}" CIDR SUBNET APIP N
+  command -v iptables >/dev/null 2>&1 || { log "ERROR: iptables is not installed (apt install iptables) - cannot set up the AP firewall"; return 1; }
+  [[ "$SHARE" =~ ^[01]$ && "$ISOLATE" =~ ^[01]$ && "$GUI" =~ ^[0-9]{1,5}$ ]] || { log "DENIED: bad ap-share arguments"; return 1; }
   CIDR=$(ip -4 -o addr show dev "$IFACE" 2>/dev/null | awk '{print $4; exit}')
   [[ -n "$CIDR" ]] || { log "ERROR: $IFACE has no IPv4 address yet - cannot work out the AP subnet"; return 1; }
   SUBNET=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$CIDR") \
     || { log "ERROR: bad address $CIDR"; return 1; }
+  APIP="${CIDR%%/*}"
   share_clear
-  sysctl -qw net.ipv4.ip_forward=1
-  printf '# Written by Onryo: share the uplink with Wi-Fi AP clients\nnet.ipv4.ip_forward=1\n' > "$SYSCTL_FILE"
+  if [[ "$SHARE" == 0 && "$ISOLATE" == 0 ]]; then
+    rm -f "$SYSCTL_FILE"; log "ap-share: nothing to do (sharing off, isolation off)"; return 0
+  fi
+
+  # ---- forwarding ----
   iptables -w -N ONRYO-FWD
-  # AP clients must never reach the host's containers
-  iptables -w -A ONRYO-FWD -i "$IFACE" -o docker0 -j DROP
-  iptables -w -A ONRYO-FWD -i "$IFACE" -o 'br-+'  -j DROP
-  iptables -w -A ONRYO-FWD -i "$IFACE" ! -o "$IFACE" -j ACCEPT
-  iptables -w -A ONRYO-FWD -o "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  if [[ "$SHARE" == 1 ]]; then
+    sysctl -qw net.ipv4.ip_forward=1
+    printf '# Written by Onryo: share the uplink with Wi-Fi AP clients\nnet.ipv4.ip_forward=1\n' > "$SYSCTL_FILE"
+    iptables -w -A ONRYO-FWD -o "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    iptables -w -A ONRYO-FWD -i "$IFACE" -o docker0 -j DROP
+    iptables -w -A ONRYO-FWD -i "$IFACE" -o 'br-+'  -j DROP
+    if [[ "$ISOLATE" == 1 ]]; then
+      for N in $PRIVATE_NETS; do iptables -w -A ONRYO-FWD -i "$IFACE" -d "$N" -j DROP; done
+      iptables -w -A ONRYO-FWD -o "$IFACE" -j DROP        # nothing new may be started TOWARDS AP clients
+    fi
+    iptables -w -A ONRYO-FWD -i "$IFACE" ! -o "$IFACE" -j ACCEPT
+  else
+    # not sharing: make sure NOTHING is routed to or from the AP (Docker may have ip_forward on)
+    iptables -w -A ONRYO-FWD -i "$IFACE" -j DROP
+    iptables -w -A ONRYO-FWD -o "$IFACE" -j DROP
+    rm -f "$SYSCTL_FILE"
+  fi
   iptables -w -I FORWARD 1 -j ONRYO-FWD
-  iptables -w -t nat -N ONRYO-NAT
-  iptables -w -t nat -A ONRYO-NAT -s "$SUBNET" ! -o "$IFACE" -j MASQUERADE
-  iptables -w -t nat -I POSTROUTING 1 -j ONRYO-NAT
-  log "ap-share on: $SUBNET ($IFACE) is NATed out through whatever interface holds the default route"
+  if [[ "$SHARE" == 1 ]]; then
+    iptables -w -t nat -N ONRYO-NAT
+    iptables -w -t nat -A ONRYO-NAT -s "$SUBNET" ! -o "$IFACE" -j MASQUERADE
+    iptables -w -t nat -I POSTROUTING 1 -j ONRYO-NAT
+  fi
+
+  # ---- isolation of the server itself ----
+  if [[ "$ISOLATE" == 1 ]]; then
+    iptables -w -N ONRYO-IN
+    iptables -w -A ONRYO-IN -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    iptables -w -A ONRYO-IN -i "$IFACE" -p udp --dport 67 -j ACCEPT                    # DHCP
+    iptables -w -A ONRYO-IN -i "$IFACE" -d "$APIP" -p udp --dport 53 -j ACCEPT         # DNS
+    iptables -w -A ONRYO-IN -i "$IFACE" -d "$APIP" -p tcp --dport 53 -j ACCEPT
+    [[ "$GUI" != 0 ]] && iptables -w -A ONRYO-IN -i "$IFACE" -d "$APIP" -p tcp --dport "$GUI" -j ACCEPT
+    iptables -w -A ONRYO-IN -i "$IFACE" -j DROP
+    iptables -w -I INPUT 1 -j ONRYO-IN
+    iptables -w -N ONRYO-OUT
+    iptables -w -A ONRYO-OUT -o "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+    iptables -w -A ONRYO-OUT -o "$IFACE" -p udp --sport 67 --dport 68 -j ACCEPT        # DHCP replies
+    iptables -w -A ONRYO-OUT -o "$IFACE" -p udp --sport 53 -j ACCEPT                   # DNS replies
+    iptables -w -A ONRYO-OUT -o "$IFACE" -j DROP
+    iptables -w -I OUTPUT 1 -j ONRYO-OUT
+    if command -v ip6tables >/dev/null 2>&1; then
+      ip6tables -w -N ONRYO-IN;  ip6tables -w -A ONRYO-IN  -i "$IFACE" -j DROP; ip6tables -w -I INPUT 1 -j ONRYO-IN
+      ip6tables -w -N ONRYO-OUT; ip6tables -w -A ONRYO-OUT -o "$IFACE" -j DROP; ip6tables -w -I OUTPUT 1 -j ONRYO-OUT
+      ip6tables -w -N ONRYO-FWD; ip6tables -w -A ONRYO-FWD -i "$IFACE" -j DROP; ip6tables -w -A ONRYO-FWD -o "$IFACE" -j DROP
+      ip6tables -w -I FORWARD 1 -j ONRYO-FWD
+    fi
+  fi
+  log "ap-share on: $SUBNET ($IFACE) share=$SHARE isolate=$ISOLATE gui_port=$GUI"
 }
 
 ACTION="${1:-}"
@@ -189,13 +252,13 @@ case "$ACTION" in
     ;;
 
   ap-share)
-    # ap-share on <iface> | ap-share off
-    # Give AP clients internet through the uplink (NAT + forwarding), or remove it.
+    # ap-share on <iface> [<share 0|1> <isolate 0|1> <gui-port|0>] | ap-share off
+    # AP firewall: internet sharing through the uplink (NAT) and/or client isolation.
     case "${1:-}" in
       on)
         IFACE="${2:-}"
         [[ "$IFACE" =~ ^[a-zA-Z0-9_]+$ ]] || { log "DENIED: bad iface $IFACE"; exit 1; }
-        share_on "$IFACE" || exit 1
+        share_on "$IFACE" "${3:-1}" "${4:-1}" "${5:-0}" || exit 1
         ;;
       off) log "ap-share off"; share_off ;;
       *)   log "DENIED: ap-share ${1:-}"; exit 1 ;;

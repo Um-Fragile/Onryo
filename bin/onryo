@@ -364,41 +364,59 @@ def status():
             problems.append(f"AP interface {ap_iface} is not in AP mode (not broadcasting)")
         _, sta, _ = run("iw", "dev", ap_iface, "station", "dump")
         line(OK, f"connected clients: {len(re.findall(r'^Station ', sta, re.M))}")
-        # ---- internet sharing for AP clients ----
+        # ---- AP network (IP / DHCP / DNS) ----
+        try:
+            _dns = ", ".join(cfg.get("dns_servers") or ["1.1.1.1"])
+            _dhcp = (f"DHCP {cfg.get('dhcp_start', '192.168.42.10')} - {cfg.get('dhcp_end', '192.168.42.100')}, "
+                     f"lease {cfg.get('dhcp_lease', '24h')}") if cfg.get("dhcp_enabled", True) else "DHCP OFF"
+            line(OK, f"AP network: {cfg.get('ap_ip', '192.168.42.1')}/{cfg.get('ap_prefix', 24)}  {_dhcp}  DNS {_dns} "
+                     f"({cfg.get('dns_mode', 'relay')})")
+        except Exception:
+            pass
+        # ---- AP firewall: internet sharing + client isolation ----
         share_on = cfg.get("share_internet", True)
+        isolate  = cfg.get("isolate_ap_clients", True)
+        allow_gui = cfg.get("ap_allow_gui", False)
         _, routes, _ = run("ip", "-4", "route", "show", "default")
         defdevs = [m for m in re.findall(r"dev (\S+)", routes) if m != ap_iface]
         _, fwd, _ = run("sysctl", "-n", "net.ipv4.ip_forward")
-        rc_f, _, _ = run("iptables", "-w", "-C", "FORWARD", "-j", "ONRYO-FWD")
-        rc_n, _, _ = run("iptables", "-w", "-t", "nat", "-C", "POSTROUTING", "-j", "ONRYO-NAT")
-        rules_ok = rc_f == 0 and rc_n == 0
-        if os.geteuid() != 0 and not rules_ok:
-            rules_ok = None          # iptables needs root: cannot tell
-        if not share_on:
-            line(WARN, "internet sharing for AP clients is OFF (enable it on the Network page: 'Share internet')")
+
+        def have(*chain_args):
+            if os.geteuid() != 0:
+                return None                       # iptables needs root: cannot tell
+            return run("iptables", "-w", *chain_args)[0] == 0
+
+        if not share_on and not isolate:
+            line(WARN, "AP firewall: internet sharing OFF and client isolation OFF")
         else:
-            line(WARN if rules_ok is None else (OK if rules_ok and fwd.strip() == "1" else BAD),
-                 f"internet sharing: rules {'(run with sudo to check)' if rules_ok is None else ('present' if rules_ok else 'MISSING')}, ip_forward={fwd.strip() or '?'}")
-            if rules_ok is False or fwd.strip() != "1":
-                problems.append("AP internet sharing (NAT) is enabled but not active - run: sudo onryo -restart")
+            checks = [("forward rules", have("-C", "FORWARD", "-j", "ONRYO-FWD"))]
+            if share_on:
+                checks.append(("NAT", have("-t", "nat", "-C", "POSTROUTING", "-j", "ONRYO-NAT")))
+            if isolate:
+                checks.append(("isolation (in/out)", have("-C", "INPUT", "-j", "ONRYO-IN")))
+            missing = [n for n, v in checks if v is False]
+            unknown = any(v is None for _, v in checks)
+            st = BAD if missing else (WARN if unknown else OK)
+            line(st, "AP firewall: " + ("rules MISSING: " + ", ".join(missing) if missing
+                 else "run with sudo to verify the rules" if unknown else "rules present"))
+            if missing:
+                problems.append("AP firewall rules are not active (" + ", ".join(missing) + ") - run: sudo onryo -restart")
+            line(OK if share_on else WARN,
+                 "internet sharing: " + ("ON (NAT through the default-route uplink)" if share_on
+                                         else "OFF - AP clients get no internet"))
+            if share_on and fwd.strip() != "1":
+                line(BAD, "net.ipv4.ip_forward is not 1")
+                problems.append("ip_forward is 0 - AP clients have no internet; run: sudo onryo -restart")
+            line(OK if isolate else WARN,
+                 "client isolation: " + (("ON - AP clients can only reach each other and the public internet"
+                                          + (f" (+ web GUI port allowed)" if allow_gui else "; the server itself is closed to them"))
+                                         if isolate else "OFF - AP clients can reach this server and its LAN"))
+        if share_on:
             if defdevs:
                 line(OK, f"uplink for AP clients: {', '.join(defdevs)} (default route)")
             else:
                 line(WARN, "no uplink with a default route - AP clients can connect but have NO internet "
                            "(connect the uplink adapter to Wi-Fi/ethernet)")
-        if info["type"] == "monitor":
-            line(BAD, f"{ap_iface} is in MONITOR mode - an AP cannot run in monitor mode. "
-                      f"Switch it back with: sudo ip link set {ap_iface} down && "
-                      f"sudo iw dev {ap_iface} set type managed && sudo onryo -restart")
-        if not beaconing or any(unit_info(u).get("ActiveState") != "active" for u, _, _ in AP_UNITS):
-            _, jl, _ = run("journalctl", "-u", "onryo-hostapd", "-u", "onryo-dnsmasq",
-                           "-n", "8", "--no-pager", "-o", "cat")
-            if jl:
-                print("    last hostapd/dnsmasq log lines:")
-                for ln in jl.splitlines()[-8:]:
-                    print("      " + ln)
-            for ln in tail_issues(LOG_DIR / "helper.log", 3):
-                print("      helper: " + ln)
     print()
 
     # ---- recent network-setup problems ----
@@ -623,6 +641,9 @@ def diag():
     _cmd(out, "ip", "-4", "route", "show")
     _cmd(out, "sysctl", "net.ipv4.ip_forward")
     _cmd(out, "iptables", "-w", "-S", "ONRYO-FWD")
+    _cmd(out, "iptables", "-w", "-S", "ONRYO-IN")
+    _cmd(out, "iptables", "-w", "-S", "ONRYO-OUT")
+    _cmd(out, "ip6tables", "-w", "-S", "ONRYO-FWD")
     _cmd(out, "iptables", "-w", "-t", "nat", "-S", "ONRYO-NAT")
 
     _sec(out, "service state")

@@ -325,3 +325,12 @@ textarea.form-input { min-height: 200px; font-family: monospace; resize: vertica
 .ap-panel { margin-top: 1.5rem; }
 .ap-clients-table th, .ap-clients-table td { padding: 0.4rem 0.75rem; }
 .regen-btn { font-size: 0.8rem; padding: 0.3rem 0.6rem; }
+
+/* Network page sub-tabs */
+.subtabs { display: flex; gap: .25rem; border-bottom: 1px solid var(--border); margin: 0 0 1.25rem; }
+.subtab {
+  background: none; border: 0; border-bottom: 2px solid transparent; color: var(--text-muted);
+  padding: .55rem 1rem; cursor: pointer; font: inherit;
+}
+.subtab:hover { color: var(--text); }
+.subtab.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
