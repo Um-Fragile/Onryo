@@ -125,12 +125,12 @@ if [[ -f "$REPO_DIR/driver_setup.sh" ]]; then
   # REPAIR: detect every wireless adapter; any that has no working driver gets one
   # (in-kernel driver unblocked/loaded first, DKMS only as a last resort). Asked
   # separately because it may comment out third-party modprobe.d blacklist entries
-  # (backed up first). Default YES: an adapter without a driver is useless to Onryo.
+  # (backed up first). Default NO; run later with: sudo onryo -repair-drivers
   if [[ $NON_INTERACTIVE -eq 0 ]]; then
-    read -rp "Repair wireless adapters that have no working driver (re-enable in-kernel drivers blocked by blacklists, load firmware, rebuild DKMS as a last resort)? (yes/no) [yes]: " REPAIR_DRIVERS_ANSWER
-    REPAIR_DRIVERS_ANSWER="${REPAIR_DRIVERS_ANSWER:-yes}"
+    read -rp "Repair wireless adapters that have no working driver (re-enable in-kernel drivers blocked by blacklists, load firmware, rebuild DKMS as a last resort)? (yes/no) [no]: " REPAIR_DRIVERS_ANSWER
+    REPAIR_DRIVERS_ANSWER="${REPAIR_DRIVERS_ANSWER:-no}"
   else
-    REPAIR_DRIVERS_ANSWER=$(preseed_get "repair_wireless_drivers" "true")
+    REPAIR_DRIVERS_ANSWER=$(preseed_get "repair_wireless_drivers" "false")
   fi
   DRIVER_EXTRA_FLAGS=()
   case "$REPAIR_DRIVERS_ANSWER" in

@@ -12,7 +12,7 @@
   "dhcp_end": "192.168.42.100",
   "install_docker": true,
   "purge_wireless_drivers": false,
-  "repair_wireless_drivers": true,
+  "repair_wireless_drivers": false,
   "auto_repair_drivers": true,
   "install_megacmd": true,
   "input_lockout": true,
