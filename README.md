@@ -198,6 +198,9 @@ or NetworkManager profile, and nothing is transmitted. It never touches the main
 access point. Off by default; needs a Wi-Fi adapter whose driver supports monitor mode.
 
 - Optional channel and width (0 = stay on the adapter's current channel).
+- Channel hopping (off by default): while recording, the adapter steps through a channel list
+  (default 1, 6, 11) every N seconds. Channels the adapter or regulatory domain refuses are skipped.
+- Time limit: stop the recording automatically after N minutes (0 = never).
 - Recording: tcpdump ring buffers in `/var/lib/onryo-captures` (download as .pcap for Wireshark).
   The ring size is capped, so a recording can never fill the disk.
 - "Monitor mode off" returns the adapter to managed mode, idle. `onryo -status` shows the state;

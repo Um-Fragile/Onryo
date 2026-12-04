@@ -136,6 +136,8 @@ PT_STATE="$PT_RUN/onryo-pt.state"
 PT_CAPDIR="${ONRYO_CAPTURE_DIR:-/var/lib/onryo-captures}"
 PT_NSETC="${ONRYO_NETNS_ETC:-/etc/netns}/$PT_NS"
 PT_UNIT="onryo-pentest-capture"
+PT_HOP_UNIT="onryo-pentest-hop"
+PT_CAPINFO="$PT_RUN/onryo-pt-capture.info"
 PT_IPV4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
 
 # is <mac> tagged with <role> in network-roles.json?
@@ -231,7 +233,9 @@ pt_strip_uplink() {   # <iface>
 pt_teardown() {
   local MODE IFACE PHY
   MODE=$(pt_state mode); IFACE=$(pt_state iface); PHY=$(pt_state phy)
+  systemctl stop "$PT_HOP_UNIT" 2>/dev/null || true
   systemctl stop "$PT_UNIT" 2>/dev/null || true
+  rm -f "$PT_CAPINFO"
   case "$MODE" in
     join)
       pt_kill_pidfile "$PT_RUN/onryo-pt-dhclient.pid"
@@ -652,6 +656,11 @@ EOF
       echo "up=0"
     fi
     echo "capture=$(systemctl is-active "$PT_UNIT" 2>/dev/null || true)"
+    if systemctl is-active --quiet "$PT_UNIT" 2>/dev/null; then
+      [[ -f "$PT_CAPINFO" ]] && cat "$PT_CAPINFO"
+    else
+      rm -f "$PT_CAPINFO"
+    fi
     echo "tcpdump=$(command -v tcpdump >/dev/null 2>&1 && echo yes || echo no)"
     ;;
 
@@ -670,21 +679,55 @@ EOF
     chmod 750 "$PT_CAPDIR" 2>/dev/null || true
     AVAIL=$(df -Pm "$PT_CAPDIR" 2>/dev/null | awk 'NR==2{print $4}')
     [[ -z "$AVAIL" || "$AVAIL" -ge 300 ]] || { log "ERROR: less than 300 MB free in $PT_CAPDIR - free some space first"; exit 1; }
+    HOPEN=$(pt_cfg hop_enabled 0); HCH=$(pt_cfg hop_channels "1 6 11"); HINT=$(pt_cfg hop_interval 2)
+    TMO=$(pt_cfg timeout_min 0); HW=$(pt_cfg width HT20)
+    [[ "$TMO" =~ ^[0-9]{1,4}$ && "$TMO" -le 1440 ]] || { log "DENIED: bad stop-after time"; exit 1; }
+    [[ "$HW" =~ ^(NOHT|HT20|HT40\+|HT40-|80MHz)$ ]] || { log "DENIED: bad channel width"; exit 1; }
+    GOOD=()
+    if [[ "$HOPEN" == 1 ]]; then
+      [[ "$HINT" =~ ^[0-9]{1,3}$ && "$HINT" -ge 1 && "$HINT" -le 300 ]] || { log "DENIED: bad hop time"; exit 1; }
+      N=0
+      for C in $HCH; do
+        [[ "$C" =~ ^[0-9]{1,3}$ && "$C" -ge 1 && "$C" -le 196 ]] || { log "DENIED: bad hop channel '$C'"; exit 1; }
+        N=$((N+1)); [[ $N -le 40 ]] || { log "DENIED: too many hop channels"; exit 1; }
+        # keep only channels this adapter/regulatory domain really allows
+        if iw dev "$IFACE" set channel "$C" "$HW" 2>/dev/null || iw dev "$IFACE" set channel "$C" 2>/dev/null; then GOOD+=("$C")
+        else log "WARN: channel $C is not available on $IFACE (driver or regulatory domain) - skipped"; fi
+      done
+      [[ ${#GOOD[@]} -gt 0 ]] || { log "ERROR: none of the hop channels ($HCH) can be used on $IFACE"; exit 1; }
+    fi
     pt_exec_prefix
     OUT="$PT_CAPDIR/pt-$(date +%Y%m%d-%H%M%S).pcap"
     TD=(tcpdump -i "$IFACE" -nn -U -s "$SNAP" -C "$RMB" -W "$RF" -w "$OUT")
     id onryo >/dev/null 2>&1 && TD+=(-Z onryo)
     [[ -n "$FILTER" ]] && TD+=("$FILTER")
     log "pentest-capture-start $IFACE -> $OUT (ring ${RF} x ${RMB} MB, filter: ${FILTER:-none})"
-    systemctl reset-failed "$PT_UNIT" 2>/dev/null || true
-    systemd-run --unit="$PT_UNIT" --collect -q --description="Onryo pentest capture" -- "${PT_EXEC[@]}" "${TD[@]}"
+    systemctl reset-failed "$PT_UNIT" "$PT_HOP_UNIT" 2>/dev/null || true
+    SR=(systemd-run --unit="$PT_UNIT" --collect -q --description="Onryo pentest capture")
+    if [[ "$TMO" -gt 0 ]]; then SR+=(-p "RuntimeMaxSec=$((TMO*60))"); fi        # the recording stops by itself
+    "${SR[@]}" -- "${PT_EXEC[@]}" "${TD[@]}"
     sleep 1.5
     systemctl is-active --quiet "$PT_UNIT" || { log "ERROR: the capture stopped right after starting:"; journalctl -u "$PT_UNIT" -n 6 --no-pager 2>&1 | tail -6 >&2 || true; exit 1; }
+    {
+      echo "cap_started=$(date +%s)"; echo "cap_timeout_min=$TMO"
+      if [[ ${#GOOD[@]} -gt 0 ]]; then echo "cap_hop=${GOOD[*]}"; echo "cap_hop_interval=$HINT"; fi
+    } > "$PT_CAPINFO"
+    if [[ ${#GOOD[@]} -gt 0 ]]; then
+      # channel hopper: bound to the recording, so it ends whenever the recording ends (stop, time limit, crash)
+      systemd-run --unit="$PT_HOP_UNIT" --collect -q --description="Onryo pentest channel hopping" \
+        -p "BindsTo=$PT_UNIT.service" -p "After=$PT_UNIT.service" -- /bin/bash -c \
+        'I=$1; D=$2; W=$3; shift 3; while :; do for c in "$@"; do iw dev "$I" set channel "$c" "$W" 2>/dev/null || iw dev "$I" set channel "$c" 2>/dev/null; sleep "$D"; done; done' \
+        onryo-hop "$IFACE" "$HINT" "$HW" "${GOOD[@]}"
+      log "pentest: channel hopping on ${GOOD[*]} every ${HINT}s"
+    fi
+    if [[ "$TMO" -gt 0 ]]; then log "pentest: the recording stops by itself after ${TMO} min"; fi
     ;;
 
   pentest-capture-stop)
     log "pentest-capture-stop"
+    systemctl stop "$PT_HOP_UNIT" 2>/dev/null || true
     systemctl stop "$PT_UNIT" 2>/dev/null || true
+    rm -f "$PT_CAPINFO"
     ;;
 
   pentest-peek)

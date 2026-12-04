@@ -941,7 +941,7 @@ async def api_ap_net_save(body: APNetBody, _token: str = Depends(require_auth)):
         raise HTTPException(400, msg)
     return {"ok": True, "message": msg, "settings": settings}
 
-# ---- pentest uplink: an isolated 2nd uplink for inspecting traffic ------------------------------
+# ---- pentest: monitor-mode adapter with every uplink function stripped ------------------------------
 class PentestCaptureBody(BaseModel):
     filter: str = ""
     snaplen: int = 262144
@@ -952,17 +952,12 @@ class PentestBody(BaseModel):
     enabled: bool = False
     autostart: bool = False
     auto_capture: bool = False
-    mode: str = "join"
-    ssid: str = ""
-    psk: str | None = None          # None = keep the stored password; "" = open network
-    hidden: bool = False
-    dhcp: bool = True
-    static_ip: str = ""
-    static_prefix: int = 24
-    static_gw: str = ""
-    static_dns: list[str] = []
     channel: int = 0
     width: str = "HT20"
+    hop_enabled: bool = False
+    hop_channels: list | str = [1, 6, 11]      # validated in pentest_net (readable error messages)
+    hop_interval: int = 2
+    timeout_min: int = 0
     capture: PentestCaptureBody = PentestCaptureBody()
 
 @app.get("/api/pentest")
