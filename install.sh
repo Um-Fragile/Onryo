@@ -91,6 +91,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
   hostapd dnsmasq \
   iw rfkill wpasupplicant \
   iptables \
+  tcpdump isc-dhcp-client \
   network-manager \
   udev \
   iproute2 iputils-ping \
@@ -225,6 +226,8 @@ getent group docker >/dev/null || groupadd --system docker
 usermod -aG docker "$ONRYO_USER" || true
 
 mkdir -p "$ONRYO_HOME" "$ETC_DIR" "$LOG_DIR"
+# pentest uplink capture files (tcpdump ring buffers); the helper creates/owns it on first use too
+mkdir -p /var/lib/onryo-captures && chown "$ONRYO_USER:$ONRYO_USER" /var/lib/onryo-captures && chmod 750 /var/lib/onryo-captures
 chown -R "$ONRYO_USER:$ONRYO_USER" "$ONRYO_HOME" "$LOG_DIR"
 # /etc/onryo holds the app-managed config (network roles/names, Wi-Fi list, AP
 # config). The onryo service user writes these at runtime from the web GUI, so

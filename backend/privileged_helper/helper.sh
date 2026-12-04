@@ -118,6 +118,147 @@ share_on() {
   log "ap-share on: $SUBNET ($IFACE) share=$SHARE isolate=$ISOLATE gui_port=$GUI"
 }
 
+# ---- pentest uplink: an isolated 2nd uplink for inspecting traffic ------------------
+# The adapter with the 'pentest' role is NEVER shared with the main uplink, the AP or NAT:
+#   join    : the adapter is moved into its own network namespace (onryo-pt) - own routes, own
+#             default gateway, own DNS, own firewall, IP forwarding off - and joins the target
+#             network there (Wi-Fi via wpa_supplicant, or ethernet). The host's routing table,
+#             DNS, NetworkManager and the AP's NAT/isolation rules never see it.
+#   monitor : passive 802.11 capture on the adapter itself (no association, nothing transmitted).
+# Captures are tcpdump runs (ring buffer) on that adapter only.
+PT_NS="onryo-pt"
+PT_ETC="${ONRYO_ETC:-/etc/onryo}"
+PT_CFG="$PT_ETC/pentest-uplink.json"
+PT_WPA="$PT_ETC/pentest-wpa.conf"
+PT_ROLES="${ONRYO_NET_ROLES:-$PT_ETC/network-roles.json}"
+PT_RUN="${ONRYO_RUN_DIR:-/run}"
+PT_STATE="$PT_RUN/onryo-pt.state"
+PT_CAPDIR="${ONRYO_CAPTURE_DIR:-/var/lib/onryo-captures}"
+PT_NSETC="${ONRYO_NETNS_ETC:-/etc/netns}/$PT_NS"
+PT_UNIT="onryo-pentest-capture"
+PT_IPV4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+
+# the privilege boundary: only an adapter the operator gave the 'pentest' role may be touched
+pt_role_ok() {   # <mac>
+  python3 - "$PT_ROLES" "$1" <<'PY'
+import json, sys
+try:
+    roles = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+mac = sys.argv[2].lower()
+sys.exit(0 if any(k.lower() == mac and v == "pentest" for k, v in roles.items()) else 1)
+PY
+}
+
+pt_cfg() {       # <dotted.key> [default] -> value (bool -> 1/0, list -> space separated)
+  python3 - "$PT_CFG" "$1" "${2:-}" <<'PY'
+import json, sys
+try:
+    d = json.load(open(sys.argv[1]))
+except Exception:
+    d = {}
+cur = d
+for part in sys.argv[2].split("."):
+    cur = cur.get(part) if isinstance(cur, dict) else None
+v = sys.argv[3] if cur is None else cur
+if isinstance(v, bool):
+    v = "1" if v else "0"
+if isinstance(v, list):
+    v = " ".join(str(x) for x in v)
+print(v)
+PY
+}
+
+pt_state() { [[ -f "$PT_STATE" ]] && sed -n "s/^$1=//p" "$PT_STATE" | head -1 || true; }
+
+pt_kill_pidfile() {   # <pidfile>
+  local P
+  [[ -f "$1" ]] || return 0
+  P=$(<"$1")
+  [[ "$P" =~ ^[0-9]+$ ]] && kill "$P" 2>/dev/null || true
+  rm -f "$1"
+}
+
+pt_exec_prefix() {    # sets PT_EXEC: how to run a command on the pentest adapter
+  PT_EXEC=()
+  [[ "$(pt_state mode)" == join ]] && PT_EXEC=(ip netns exec "$PT_NS")
+  return 0
+}
+
+pt_filter() {         # validated BPF filter from the config ('' = capture everything)
+  local F; F=$(pt_cfg capture.filter "")
+  # ERE bracket expression: ']' and '[' first, '-' last. Letters, digits, space and . : / _ ( ) ! & | < > = ,
+  [[ "$F" =~ ^[][A-Za-z0-9\ .:/_\(\)\!\&\|\<\>=,-]{0,200}$ ]] || { log "DENIED: capture filter contains characters that are not allowed"; return 1; }
+  printf '%s' "$F"
+}
+
+pt_write_dhclient_script() {
+  local S="$PT_RUN/onryo-pt-dhclient-script"
+  cat > "$S" <<'DHS'
+#!/bin/bash
+# Onryo pentest uplink: dhclient-script replacement. It runs INSIDE the pentest namespace and only
+# configures that namespace. It never touches the host's resolv.conf / resolved / NetworkManager.
+NSETC="__NSETC__"
+case "$reason" in
+  BOUND|RENEW|REBIND|REBOOT)
+    [[ "$new_ip_address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || exit 0
+    PFX=24
+    [[ "$new_subnet_mask" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && \
+      PFX=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_network("0.0.0.0/"+sys.argv[1]).prefixlen)' "$new_subnet_mask" 2>/dev/null || echo 24)
+    ip -4 addr replace "$new_ip_address/$PFX" dev "$interface"
+    for r in $new_routers; do
+      [[ "$r" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && { ip route replace default via "$r" dev "$interface"; break; }
+    done
+    mkdir -p "$NSETC"
+    : > "$NSETC/resolv.conf.new"
+    for d in $new_domain_name_servers; do
+      [[ "$d" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && echo "nameserver $d" >> "$NSETC/resolv.conf.new"
+    done
+    mv -f "$NSETC/resolv.conf.new" "$NSETC/resolv.conf"
+    ;;
+  EXPIRE|FAIL|RELEASE|STOP)
+    ip -4 addr flush dev "$interface" scope global 2>/dev/null
+    ip route flush dev "$interface" 2>/dev/null
+    ;;
+esac
+exit 0
+DHS
+  sed -i "s#__NSETC__#$PT_NSETC#" "$S"
+  chmod 700 "$S"
+  printf '%s' "$S"
+}
+
+# pt_teardown: best-effort, idempotent; always leaves the adapter back in the host namespace
+pt_teardown() {
+  local MODE IFACE PHY
+  MODE=$(pt_state mode); IFACE=$(pt_state iface); PHY=$(pt_state phy)
+  systemctl stop "$PT_UNIT" 2>/dev/null || true
+  case "$MODE" in
+    join)
+      pt_kill_pidfile "$PT_RUN/onryo-pt-dhclient.pid"
+      pt_kill_pidfile "$PT_RUN/onryo-pt-wpa.pid"
+      if [[ -n "$IFACE" ]]; then
+        if [[ -n "$PHY" ]]; then
+          ip netns exec "$PT_NS" iw phy "$PHY" set netns 1 2>/dev/null || true
+        else
+          ip netns exec "$PT_NS" ip link set "$IFACE" netns 1 2>/dev/null || true
+        fi
+      fi
+      ip netns del "$PT_NS" 2>/dev/null || true
+      rm -rf "$PT_NSETC" "$PT_RUN/onryo-pt-wpa" "$PT_RUN/onryo-pt-dhclient-script"
+      ;;
+    monitor)
+      if [[ -n "$IFACE" && -d "/sys/class/net/$IFACE" ]]; then
+        ip link set "$IFACE" down 2>/dev/null || true
+        iw dev "$IFACE" set type managed 2>/dev/null || true
+        ip link set "$IFACE" up 2>/dev/null || true
+      fi
+      ;;
+  esac
+  rm -f "$PT_STATE"
+}
+
 ACTION="${1:-}"
 shift || true
 
@@ -456,6 +597,155 @@ EOF
     ;;
 
   # --- input lockout -------------------------------------------------------
+  pentest-up)
+    # pentest-up <iface> <join|monitor>   (settings come from /etc/onryo/pentest-uplink.json)
+    IFACE="${1:-}"; MODE="${2:-}"
+    [[ "$IFACE" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || { log "DENIED: bad iface"; exit 1; }
+    [[ "$MODE" == join || "$MODE" == monitor ]] || { log "DENIED: bad pentest mode"; exit 1; }
+    [[ -f "$PT_STATE" ]] && { log "ERROR: the pentest uplink is already up ($(pt_state mode) on $(pt_state iface)) - bring it down first"; exit 1; }
+    [[ -d "/sys/class/net/$IFACE" ]] || { log "ERROR: interface $IFACE does not exist (is the adapter plugged in / its driver loaded?)"; exit 1; }
+    MAC=$(<"/sys/class/net/$IFACE/address")
+    pt_role_ok "$MAC" || { log "DENIED: $IFACE ($MAC) does not have the 'pentest' role - the AP, uplink and client adapters are never touched"; exit 1; }
+    log "pentest-up $IFACE $MODE"
+    nmcli device set "$IFACE" managed no 2>/dev/null || true
+    rfkill unblock wifi 2>/dev/null || true
+    WIRELESS=0; [[ -d "/sys/class/net/$IFACE/wireless" || -d "/sys/class/net/$IFACE/phy80211" ]] && WIRELESS=1
+
+    if [[ "$MODE" == monitor ]]; then
+      [[ $WIRELESS -eq 1 ]] || { log "ERROR: $IFACE is not a Wi-Fi adapter - monitor mode needs Wi-Fi"; exit 1; }
+      CHAN=$(pt_cfg channel 0); WIDTH=$(pt_cfg width HT20)
+      [[ "$CHAN" =~ ^[0-9]{1,3}$ ]] || { log "DENIED: bad channel"; exit 1; }
+      [[ "$WIDTH" =~ ^(NOHT|HT20|HT40\+|HT40-|80MHz)$ ]] || { log "DENIED: bad channel width"; exit 1; }
+      ip link set "$IFACE" down
+      iw dev "$IFACE" set type monitor || { log "ERROR: $IFACE could not be put into monitor mode (the driver may not support it)"; ip link set "$IFACE" up 2>/dev/null || true; exit 1; }
+      ip link set "$IFACE" up
+      if [[ "$CHAN" != 0 ]]; then
+        iw dev "$IFACE" set channel "$CHAN" "$WIDTH" 2>/dev/null || log "WARN: could not set channel $CHAN $WIDTH (not allowed by the regulatory domain or the driver); capturing on the current channel"
+      fi
+      printf 'mode=monitor\niface=%s\nmac=%s\n' "$IFACE" "$MAC" > "$PT_STATE"
+      log "pentest uplink: $IFACE is in monitor mode (passive; nothing is transmitted)"
+      exit 0
+    fi
+
+    # ---- join: own network namespace ----
+    DHCP=$(pt_cfg dhcp 1); SIP=$(pt_cfg static_ip ""); SPFX=$(pt_cfg static_prefix 24); SGW=$(pt_cfg static_gw ""); SDNS=$(pt_cfg static_dns "")
+    if [[ "$DHCP" != 1 ]]; then
+      [[ "$SIP" =~ $PT_IPV4 && "$SPFX" =~ ^[0-9]{1,2}$ && ( -z "$SGW" || "$SGW" =~ $PT_IPV4 ) ]] || { log "DENIED: bad static address settings"; exit 1; }
+      for D in $SDNS; do [[ "$D" =~ $PT_IPV4 ]] || { log "DENIED: bad static DNS server"; exit 1; }; done
+    fi
+    if [[ $WIRELESS -eq 1 ]]; then
+      [[ -f "$PT_WPA" ]] || { log "ERROR: no Wi-Fi settings saved (missing $PT_WPA) - save an SSID first"; exit 1; }
+      PHY=$(iw dev "$IFACE" info 2>/dev/null | awk '/wiphy/{print "phy"$2; exit}')
+      [[ -n "$PHY" ]] || { log "ERROR: cannot find the radio (phy) of $IFACE"; exit 1; }
+    fi
+    ip netns add "$PT_NS" 2>/dev/null || true
+    mkdir -p "$PT_NSETC"; : > "$PT_NSETC/resolv.conf"        # `ip netns exec` bind-mounts this over /etc/resolv.conf
+    printf 'mode=join\niface=%s\nmac=%s\nphy=%s\n' "$IFACE" "$MAC" "${PHY:-}" > "$PT_STATE"
+    ip netns exec "$PT_NS" ip link set lo up
+    ip netns exec "$PT_NS" sysctl -qw net.ipv4.ip_forward=0 2>/dev/null || true
+    ip link set "$IFACE" down 2>/dev/null || true
+    if [[ $WIRELESS -eq 1 ]]; then
+      iw phy "$PHY" set netns name "$PT_NS" 2>/dev/null || {
+        log "ERROR: the driver of $IFACE does not support moving the radio into a network namespace. Use monitor mode, or an ethernet adapter, for this adapter."
+        pt_teardown; exit 1; }
+    else
+      ip link set "$IFACE" netns "$PT_NS" || { log "ERROR: could not move $IFACE into the pentest namespace"; pt_teardown; exit 1; }
+    fi
+    ip netns exec "$PT_NS" ip link set "$IFACE" up
+    if [[ $WIRELESS -eq 1 ]]; then
+      mkdir -p "$PT_RUN/onryo-pt-wpa"
+      ip netns exec "$PT_NS" wpa_supplicant -B -i "$IFACE" -D nl80211 -c "$PT_WPA" -P "$PT_RUN/onryo-pt-wpa.pid" >/dev/null 2>&1 \
+        || { log "ERROR: wpa_supplicant failed to start on $IFACE"; pt_teardown; exit 1; }
+      OK=0
+      for ((i=0; i<30; i++)); do
+        if wpa_cli -p "$PT_RUN/onryo-pt-wpa" -i "$IFACE" status 2>/dev/null | grep -q '^wpa_state=COMPLETED'; then OK=1; break; fi
+        sleep 1
+      done
+      [[ $OK -eq 1 ]] || { log "ERROR: could not join the Wi-Fi network within 30s (wrong password, out of range, or unsupported security)"; pt_teardown; exit 1; }
+    fi
+    if [[ "$DHCP" == 1 ]]; then
+      DS=$(pt_write_dhclient_script)
+      timeout 45 ip netns exec "$PT_NS" dhclient -1 -q -pf "$PT_RUN/onryo-pt-dhclient.pid" -lf "$PT_RUN/onryo-pt-dhclient.leases" -sf "$DS" "$IFACE" >/dev/null 2>&1 || true
+      if ! ip netns exec "$PT_NS" ip -4 -o addr show dev "$IFACE" scope global 2>/dev/null | grep -q inet; then
+        log "WARN: connected, but DHCP gave no address within 45s - traffic can still be captured; set a static address if the network has no DHCP"
+      fi
+    else
+      ip netns exec "$PT_NS" ip addr replace "$SIP/$SPFX" dev "$IFACE"
+      [[ -n "$SGW" ]] && ip netns exec "$PT_NS" ip route replace default via "$SGW" dev "$IFACE"
+      : > "$PT_NSETC/resolv.conf"
+      for D in $SDNS; do echo "nameserver $D" >> "$PT_NSETC/resolv.conf"; done
+    fi
+    log "pentest uplink: $IFACE joined in namespace $PT_NS (isolated from the main uplink and the AP)"
+    ;;
+
+  pentest-down)
+    log "pentest-down"
+    pt_teardown
+    ;;
+
+  pentest-status)
+    # key=value lines for the API
+    if [[ -f "$PT_STATE" ]]; then
+      MODE=$(pt_state mode); IFACE=$(pt_state iface)
+      echo "up=1"; echo "mode=$MODE"; echo "iface=$IFACE"
+      if [[ "$MODE" == join ]]; then
+        ST=$(wpa_cli -p "$PT_RUN/onryo-pt-wpa" -i "$IFACE" status 2>/dev/null | sed -n 's/^wpa_state=//p;s/^ssid=/ssid=/p' | tr '\n' ' ')
+        echo "wifi=${ST}"
+        echo "addr=$(ip netns exec "$PT_NS" ip -4 -o addr show dev "$IFACE" scope global 2>/dev/null | awk '{print $4; exit}')"
+        echo "gateway=$(ip netns exec "$PT_NS" ip -4 route show default 2>/dev/null | awk '{print $3; exit}')"
+      else
+        echo "channel=$(iw dev "$IFACE" info 2>/dev/null | awk '/channel/{print $2; exit}')"
+      fi
+    else
+      echo "up=0"
+    fi
+    echo "capture=$(systemctl is-active "$PT_UNIT" 2>/dev/null || true)"
+    ;;
+
+  pentest-capture-start)
+    [[ -f "$PT_STATE" ]] || { log "ERROR: bring the pentest uplink up first"; exit 1; }
+    systemctl is-active --quiet "$PT_UNIT" 2>/dev/null && { log "ERROR: a capture is already running"; exit 1; }
+    IFACE=$(pt_state iface); pt_role_ok "$(pt_state mac)" || { log "DENIED: the pentest role was removed from this adapter"; exit 1; }
+    FILTER=$(pt_filter) || exit 1
+    SNAP=$(pt_cfg capture.snaplen 262144); RMB=$(pt_cfg capture.ring_mb 50); RF=$(pt_cfg capture.ring_files 10)
+    [[ "$SNAP" =~ ^[0-9]{2,6}$ && "$SNAP" -ge 64 && "$SNAP" -le 262144 ]] || { log "DENIED: bad snaplen"; exit 1; }
+    [[ "$RMB" =~ ^[0-9]{1,4}$ && "$RMB" -ge 1 && "$RMB" -le 1000 ]] || { log "DENIED: bad ring size"; exit 1; }
+    [[ "$RF" =~ ^[0-9]{1,3}$ && "$RF" -ge 1 && "$RF" -le 100 ]] || { log "DENIED: bad ring file count"; exit 1; }
+    mkdir -p "$PT_CAPDIR"
+    id onryo >/dev/null 2>&1 && chown onryo:onryo "$PT_CAPDIR" 2>/dev/null || true
+    chmod 750 "$PT_CAPDIR" 2>/dev/null || true
+    AVAIL=$(df -Pm "$PT_CAPDIR" 2>/dev/null | awk 'NR==2{print $4}')
+    [[ -z "$AVAIL" || "$AVAIL" -ge 300 ]] || { log "ERROR: less than 300 MB free in $PT_CAPDIR - free some space first"; exit 1; }
+    pt_exec_prefix
+    OUT="$PT_CAPDIR/pt-$(date +%Y%m%d-%H%M%S).pcap"
+    TD=(tcpdump -i "$IFACE" -nn -U -s "$SNAP" -C "$RMB" -W "$RF" -w "$OUT")
+    id onryo >/dev/null 2>&1 && TD+=(-Z onryo)
+    [[ -n "$FILTER" ]] && TD+=("$FILTER")
+    log "pentest-capture-start $IFACE -> $OUT (ring ${RF} x ${RMB} MB, filter: ${FILTER:-none})"
+    systemctl reset-failed "$PT_UNIT" 2>/dev/null || true
+    systemd-run --unit="$PT_UNIT" --collect -q --description="Onryo pentest capture" -- "${PT_EXEC[@]}" "${TD[@]}"
+    sleep 1.5
+    systemctl is-active --quiet "$PT_UNIT" || { log "ERROR: the capture stopped right after starting:"; journalctl -u "$PT_UNIT" -n 6 --no-pager 2>&1 | tail -6 >&2 || true; exit 1; }
+    ;;
+
+  pentest-capture-stop)
+    log "pentest-capture-stop"
+    systemctl stop "$PT_UNIT" 2>/dev/null || true
+    ;;
+
+  pentest-peek)
+    # a few seconds of live traffic (headers only) for the GUI
+    [[ -f "$PT_STATE" ]] || { log "ERROR: bring the pentest uplink up first"; exit 1; }
+    IFACE=$(pt_state iface); pt_role_ok "$(pt_state mac)" || { log "DENIED: no pentest role"; exit 1; }
+    FILTER=$(pt_filter) || exit 1
+    pt_exec_prefix
+    if [[ -n "$FILTER" ]]; then
+      timeout 8 "${PT_EXEC[@]}" tcpdump -nn -l -c 40 -i "$IFACE" -s 256 "$FILTER" 2>&1 || true
+    else
+      timeout 8 "${PT_EXEC[@]}" tcpdump -nn -l -c 40 -i "$IFACE" -s 256 2>&1 || true
+    fi
+    ;;
+
   lockout-release)
     log "lockout-release – signaling input guard"
     systemctl kill --signal=SIGTERM onryo-input-guard.service 2>/dev/null || true

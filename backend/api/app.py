@@ -34,6 +34,7 @@ from network_manager.network_manager import (
     detect_missing_drivers,
 )
 from network_manager.ap_manager import APManager, DEFAULT_NET
+from pentest_net import pentest_net as _pt
 from docker_manager.docker_manager import (
     list_containers, start_container, stop_container,
     restart_container, remove_container, container_logs, pull_image, list_images,
@@ -879,6 +880,83 @@ async def api_ap_net_save(body: APNetBody, _token: str = Depends(require_auth)):
     if not ok:
         raise HTTPException(400, msg)
     return {"ok": True, "message": msg, "settings": settings}
+
+# ---- pentest uplink: an isolated 2nd uplink for inspecting traffic ------------------------------
+class PentestCaptureBody(BaseModel):
+    filter: str = ""
+    snaplen: int = 262144
+    ring_mb: int = 50
+    ring_files: int = 10
+
+class PentestBody(BaseModel):
+    enabled: bool = False
+    autostart: bool = False
+    auto_capture: bool = False
+    mode: str = "join"
+    ssid: str = ""
+    psk: str | None = None          # None = keep the stored password; "" = open network
+    hidden: bool = False
+    dhcp: bool = True
+    static_ip: str = ""
+    static_prefix: int = 24
+    static_gw: str = ""
+    static_dns: list[str] = []
+    channel: int = 0
+    width: str = "HT20"
+    capture: PentestCaptureBody = PentestCaptureBody()
+
+@app.get("/api/pentest")
+async def api_pentest_get(_token: str = Depends(require_auth)):
+    return {"config": _pt.public_config(), "status": _pt.status()}
+
+@app.post("/api/pentest/config")
+async def api_pentest_config(body: PentestBody, _token: str = Depends(require_auth)):
+    ok, msg, cfg = _pt.save_config(body.dict())
+    if not ok:
+        raise HTTPException(400, msg)
+    return {"ok": True, "message": msg, "config": cfg}
+
+def _pt_result(res):
+    ok, msg = res
+    if not ok:
+        raise HTTPException(400, msg)
+    return {"ok": True, "message": msg}
+
+@app.post("/api/pentest/up")
+async def api_pentest_up(_token: str = Depends(require_auth)):
+    return _pt_result(await asyncio.to_thread(_pt.up))
+
+@app.post("/api/pentest/down")
+async def api_pentest_down(_token: str = Depends(require_auth)):
+    return _pt_result(await asyncio.to_thread(_pt.down))
+
+@app.post("/api/pentest/capture/start")
+async def api_pentest_cap_start(_token: str = Depends(require_auth)):
+    return _pt_result(await asyncio.to_thread(_pt.capture_start))
+
+@app.post("/api/pentest/capture/stop")
+async def api_pentest_cap_stop(_token: str = Depends(require_auth)):
+    return _pt_result(await asyncio.to_thread(_pt.capture_stop))
+
+@app.post("/api/pentest/peek")
+async def api_pentest_peek(_token: str = Depends(require_auth)):
+    ok, out = await asyncio.to_thread(_pt.peek)
+    if not ok:
+        raise HTTPException(400, out)
+    return {"ok": True, "output": out}
+
+@app.get("/api/pentest/captures/{name}")
+async def api_pentest_cap_download(name: str, _token: str = Depends(require_auth)):
+    p = _pt.capture_path(name)
+    if not p:
+        raise HTTPException(404, "No such capture")
+    return FileResponse(p, media_type="application/vnd.tcpdump.pcap", filename=name)
+
+@app.delete("/api/pentest/captures/{name}")
+async def api_pentest_cap_delete(name: str, _token: str = Depends(require_auth)):
+    if not _pt.delete_capture(name):
+        raise HTTPException(404, "No such capture")
+    return {"ok": True}
 
 @app.post("/api/network/ap/start")
 async def api_ap_start(_token: str = Depends(require_auth)):

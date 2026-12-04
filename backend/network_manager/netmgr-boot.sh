@@ -291,6 +291,13 @@ if pentest_iface:
     run("nmcli", "device", "set", pentest_iface, "managed", "no")
     print(f"[netmgr] {pentest_iface} set unmanaged (pentest mode)")
 
+# Pentest uplink: only if the operator enabled it AND set it to start automatically (both default off)
+try:
+    from pentest_net.pentest_net import autostart as _pt_autostart
+    print("[netmgr] " + _pt_autostart())
+except Exception as exc:
+    print(f"[netmgr] WARN: pentest uplink autostart skipped: {exc}")
+
 if FAILED:
     print("[netmgr] Setup finished WITH FAILURES: " + ", ".join(FAILED))
     sys.exit(2)

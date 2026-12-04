@@ -340,6 +340,30 @@ def status():
                     line(OK, f"NetworkManager: {ln}")
     print()
 
+    # ---- pentest uplink (isolated 2nd uplink) ----
+    print(c("Pentest uplink (isolated 2nd uplink)", "1"))
+    try:
+        pcfg = json.loads((ETC / "pentest-uplink.json").read_text())
+    except Exception:
+        pcfg = {}
+    if not pcfg.get("enabled"):
+        line(OK, "disabled (enable it on the Network page > Pentest Uplink)")
+    else:
+        pstate = {}
+        try:
+            pstate = dict(l.split("=", 1) for l in pathlib.Path("/run/onryo-pt.state").read_text().splitlines() if "=" in l)
+        except OSError:
+            pass
+        _, cap, _ = run("systemctl", "is-active", "onryo-pentest-capture")
+        if pstate:
+            line(OK, f"up: {pstate.get('mode')} on {pstate.get('iface')}"
+                     + ("  (own network namespace - isolated from the main uplink and the AP)" if pstate.get("mode") == "join" else "  (passive)"))
+        else:
+            line(WARN, f"enabled, but the link is down (mode {pcfg.get('mode', 'join')})")
+        line(OK if cap.strip() == "active" else WARN, f"capture: {cap.strip() or 'inactive'}"
+             + ("" if cap.strip() == "active" else "   (files: /var/lib/onryo-captures)"))
+    print()
+
     # ---- access point ----
     print(c("Access point (management AP)", "1"))
     if not ap_iface:
@@ -490,6 +514,11 @@ def stop():
               "onryo-dnsmasq.service", "onryo-hostapd.service",
               "onryo-megacmd.service"]
     failed = 0
+    # release the pentest adapter + stop a running capture (the namespace would otherwise outlive the services)
+    for h in ("/opt/onryo/backend/privileged_helper/helper.sh",):
+        if os.path.exists("/run/onryo-pt.state") and os.path.exists(h):
+            rc, _, _ = run(h, "pentest-down", timeout=60)
+            print(f"  [{OK if rc == 0 else BAD}] pentest uplink down")
     for u in order:
         i = unit_info(u)
         if i.get("LoadState") != "loaded" or i.get("ActiveState") in ("inactive", "failed"):

@@ -189,3 +189,16 @@ Theme preference is saved in localStorage.
     ONRYO_FRONTEND=../frontend uvicorn api.app:app --reload --port 8080
 
 The API docs live at http://localhost:8080/docs.
+
+## Pentest uplink (isolated 2nd uplink)
+
+Network page > **Pentest Uplink**. Uses the adapter with the `pentest` role and never touches the main
+uplink, the Onryo access point, their routes, DNS, NAT or firewall. Off by default.
+
+- **Join**: the adapter joins the target network (Wi-Fi or ethernet) inside its own network namespace
+  (`onryo-pt`: own routes, DNS and firewall, IP forwarding off).
+- **Monitor**: passive 802.11 capture (nothing is transmitted).
+- Captures are tcpdump ring buffers in `/var/lib/onryo-captures` (download as .pcap for Wireshark).
+- CLI: `onryo -status` shows it; `onryo -stop` gives the adapter back.
+
+Use it only on networks you own or are explicitly authorised to test.
