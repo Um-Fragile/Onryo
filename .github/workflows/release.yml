@@ -1,37 +1,58 @@
 name: Attach release assets
 
-# Runs when a release is published, or manually (Actions tab -> Run workflow)
-# to rebuild and re-attach the files to an existing release by tag name.
+# Creates the GitHub release (if it does not exist yet) and attaches the full project as
+# .zip and .tar.gz. Runs when:
+#   - a tag named Onryo-* is pushed (release is created automatically),
+#   - a release is published in the GitHub UI,
+#   - you run it by hand (Actions tab -> Run workflow) with an existing tag name.
 on:
+  push:
+    tags:
+      - "Onryo-*"
   release:
     types: [published]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing release tag (e.g. Onryo-v.002)"
+        description: "Existing tag (e.g. Onryo-v.0026)"
         required: true
 
 permissions:
   contents: write
 
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   assets:
     runs-on: ubuntu-latest
     env:
-      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      TAG: ${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
       GH_TOKEN: ${{ github.token }}
+      REPO: ${{ github.repository }}
     steps:
-      - name: Check out the release tag (full project, all files)
+      - name: Check out the tag (full project, all files)
         uses: actions/checkout@v4
         with:
-          ref: ${{ env.TAG }}
+          ref: refs/tags/${{ github.event.release.tag_name || github.event.inputs.tag || github.ref_name }}
 
       - name: Build archives of every tracked file
         run: |
           mkdir dist
           git archive --format=zip    --prefix="${TAG}/" -o "dist/${TAG}.zip"    HEAD
           git archive --format=tar.gz --prefix="${TAG}/" -o "dist/${TAG}.tar.gz" HEAD
+          ls -l dist
           unzip -l "dist/${TAG}.zip" | tail -1
 
-      - name: Attach to the release (replaces existing copies)
-        run: gh release upload "${TAG}" dist/* --clobber --repo "${{ github.repository }}"
+      - name: Create the release if it does not exist
+        run: |
+          if gh release view "${TAG}" --repo "${REPO}" >/dev/null 2>&1; then
+            echo "Release ${TAG} already exists"
+          else
+            gh release create "${TAG}" --repo "${REPO}" --verify-tag --title "${TAG}" \
+              --notes "Onryo ${TAG}. Install: extract the archive on the server and run sudo ./install.sh"
+          fi
+
+      - name: Attach the files (replaces existing copies)
+        run: gh release upload "${TAG}" dist/* --clobber --repo "${REPO}"
