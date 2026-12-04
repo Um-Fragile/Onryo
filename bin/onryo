@@ -10,6 +10,16 @@
   onryo -repair-drivers   fix adapters with no working driver (needs sudo)
   onryo -diag      collect a report on why the AP/network setup fails (run with sudo
                    for the live hostapd test); saved under /var/log/onryo/
+  onryo -help      this list
+
+Other useful commands (full list: "Command reference" in the README):
+  journalctl -u onryo-core -f              live log of the web GUI / API
+  journalctl -u onryo-netmgr -u onryo-hostapd -u onryo-dnsmasq -b    network + AP logs
+  systemctl status onryo-core|onryo-netmgr|onryo-hostapd|onryo-dnsmasq|onryo-scan|onryo-megacmd
+  systemctl start onryo-scan.service       rescan for services now
+  tail -f /var/log/onryo/netmgr.log        network manager log
+  ls /var/lib/onryo-captures               pentest recordings (.pcap)
+  /opt/onryo/driver_setup.sh --detect      wireless driver check (--repair, --dkms, ... see README)
 
 '--status' / 'status' (and the same for start/stop/restart) also work.
 start/stop/restart need root and re-run themselves through sudo.

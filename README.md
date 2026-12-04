@@ -33,9 +33,91 @@ After install the web UI is reachable at:
 Default credentials are printed at the end of the install run and
 stored in /etc/onryo/credentials (readable only by root and the onryo user).
 
-## **Manage instance with the following commands:** 
-sudo onryo -start/stop\
-sudo onryo -status or --status or status
+## Command reference
+
+### The `onryo` command (controls Onryo itself)
+
+    sudo onryo -status          show services, web GUI, network, uplink, AP, pentest and MEGA state
+    sudo onryo -start           start everything: network setup, scanner, core, input guard, enabled plugin services
+    sudo onryo -stop            stop everything, including the AP daemons and a running pentest recording
+    sudo onryo -restart         -stop, then -start
+    sudo onryo -diag            collect a report on why the AP / network setup fails; saved under /var/log/onryo/
+    onryo -drivers              list wireless adapters and whether each has a working driver (no root needed)
+    sudo onryo -repair-drivers  fix adapters that have no working driver
+    onryo -help                 print this list
+
+  - Each command also works as `--status` or plain `status` (likewise for the others).
+  - `-start`, `-stop`, `-restart`, `-diag` and `-repair-drivers` re-run themselves through `sudo`.
+  - `-status` exits 0 when everything expected is up and 1 when a problem was found, so it works in scripts.
+  - `sudo onryo -diag` is the first thing to run (and send) when the AP, DHCP or internet sharing misbehaves.
+
+### Services (systemd)
+
+| Unit | What it is |
+|---|---|
+| `onryo-core` | API server and web GUI (port 8080) |
+| `onryo-netmgr` | network setup at boot: roles, bridges, uplink, AP, pentest autostart |
+| `onryo-hostapd` | the access point |
+| `onryo-dnsmasq` | DHCP and DNS for the access point |
+| `onryo-scan.service` / `onryo-scan.timer` | service scanner, one-shot, re-run by the timer (also known as `onryo-scanner`) |
+| `onryo-input-guard` | keyboard / mouse lockout on display hotplug |
+| `onryo-megacmd` | MEGAcmd server (only used when MEGA sync is enabled) |
+| `onryo-pentest-capture`, `onryo-pentest-hop` | exist only while a pentest recording / channel hopping runs |
+
+    sudo systemctl status onryo-core                 # state of one service
+    sudo systemctl restart onryo-core                # restart just the web GUI / API
+    sudo systemctl start onryo-scan.service          # rescan now (the GUI's Rescan button does the same)
+    systemctl list-timers onryo-scan.timer           # when the next scan runs
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" journalctl -u onryo-core -f                 # follow the live log of a service
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" journalctl -u onryo-netmgr -u onryo-hostapd -u onryo-dnsmasq -b    # network + AP logs since boot
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" tail -f /var/log/onryo/netmgr.log           # network manager log (also scanner.log, install.log)
+
+### Network and access point
+
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" onryo -diag                                 # full network / AP / DHCP / sharing report
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" ss -lunp 'sport = :67'                      # is dnsmasq listening for DHCP?
+    ip -4 addr show dev <ap-adapter>                 # the AP interface must hold the AP address (default 192.168.42.1)
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" iptables -S ONRYO-FWD                       # AP forwarding rules (also ONRYO-IN, ONRYO-OUT)
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" iptables -t nat -S ONRYO-NAT                # internet sharing (NAT) rule
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" journalctl -u onryo-dnsmasq -b -o cat       # DHCP exchanges (DISCOVER / OFFER / REQUEST / ACK)
+
+Adapter roles, AP settings, bridging and the AP network are set in the web GUI under Network.
+
+### Wireless drivers
+
+    onryo -drivers                                   # what was found, per adapter, and what would be done
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" onryo -repair-drivers                       # repair adapters with no working driver
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" ./driver_setup.sh [options]                 # the same script with every option:
+        --detect            only print what was found (no root needed)
+        --repair            unblock, load, re-probe, firmware, DKMS as a last resort
+        --dkms              prefer the out-of-tree DKMS drivers (88x2bu / 88XXau)
+        --purge | --no-purge          purge old out-of-tree drivers first (default: ask)
+        --no-auto-repair    do not roll back / repair regressions automatically at the end
+        --force             ignore "already working" checks
+        --skip-88x2bu  --skip-88xxau  --skip-mediatek  --skip-realtek     skip a driver family
+
+### Pentest
+
+Controlled from the Pentest page. From a shell:
+
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" onryo -status                               # Pentest section: monitor mode, recording
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" systemctl status onryo-pentest-capture      # a recording is running (tcpdump)
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" systemctl status onryo-pentest-hop          # channel hopping is running
+    ls -lh /var/lib/onryo-captures                   # recordings (.pcap, open in Wireshark)
+
+### MEGA sync
+
+Set up in the web GUI under Services > MEGA.
+
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" systemctl status onryo-megacmd              # the MEGAcmd server
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" -u onryo env HOME=/opt/onryo mega-whoami    # MEGAcmd's own tools, run as the onryo user
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" -u onryo env HOME=/opt/onryo mega-sync      # (these come from MEGAcmd itself, not from Onryo)
+
+### Install, update, uninstall
+
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" bash install.sh                                          # interactive install (also used to update)
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" bash install.sh --non-interactive --config preseed.json  # unattended, answers from preseed.json
+    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" bash uninstall.sh [--keep-config] [--keep-logs] [--remove-docker]
 
 ---
 
