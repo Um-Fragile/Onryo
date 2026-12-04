@@ -13,7 +13,7 @@ const LoginPage = (() => {
       <div class="login-wrap">
         <div class="login-card card">
           <div class="login-logo">
-            <span class="login-icon">&#9760;</span>
+            <span class="login-icon">&#128121;</span>
             <h1>Onryo</h1>
             <p class="login-subtitle">Homelab Server Manager</p>
           </div>
