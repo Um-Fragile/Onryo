@@ -14,7 +14,7 @@
   "purge_wireless_drivers": false,
   "repair_wireless_drivers": true,
   "auto_repair_drivers": true,
-  "install_megacmd": false,
+  "install_megacmd": true,
   "input_lockout": true,
   "input_lockout_grace_seconds": 5,
   "scan_directories": [

@@ -172,13 +172,15 @@ else
 fi
 
 # ---- MEGAcmd (optional) -------------------------------------------------------
-# MEGAcmd is MEGA's CLI (non-UI) client for MEGA cloud sync. Opt-in, same
+# MEGAcmd is MEGA's CLI (non-UI) client for MEGA cloud sync. Installed by DEFAULT
+# (answer "no" to skip). Installing it does NOT start syncing: sync stays OFF until
+# you log in and enable it on the Services page. Same
 # pattern as Docker above -- can also be installed/removed later from the GUI.
 if [[ $NON_INTERACTIVE -eq 0 ]]; then
-  read -rp "Install MEGAcmd (CLI for MEGA sync)? (yes/no) [no]: " INSTALL_MEGACMD_ANSWER
-  INSTALL_MEGACMD_ANSWER="${INSTALL_MEGACMD_ANSWER:-no}"
+  read -rp "Install MEGAcmd (headless MEGA sync client; syncing stays off until you enable it)? (yes/no) [yes]: " INSTALL_MEGACMD_ANSWER
+  INSTALL_MEGACMD_ANSWER="${INSTALL_MEGACMD_ANSWER:-yes}"
 else
-  INSTALL_MEGACMD_ANSWER=$(preseed_get "install_megacmd" "false")
+  INSTALL_MEGACMD_ANSWER=$(preseed_get "install_megacmd" "true")
 fi
 case "$INSTALL_MEGACMD_ANSWER" in
   yes|true|1) INSTALL_MEGACMD=1 ;;
@@ -521,6 +523,9 @@ if [[ $INSTALL_DOCKER -eq 0 ]]; then
 fi
 if [[ $INSTALL_MEGACMD -eq 0 ]]; then
   echo "  MEGAcmd was NOT installed. Install it anytime from System > Optional Components in the web GUI."
+fi
+if [[ $INSTALL_MEGACMD -eq 1 ]] && command -v mega-cmd &>/dev/null; then
+  echo "  MEGAcmd is installed; MEGA sync is OFF until you log in and enable it (Services page > MEGA Sync)."
 fi
 echo ""
 echo "  Start Onryo now: sudo onryo -start      (check with: onryo -status)"
