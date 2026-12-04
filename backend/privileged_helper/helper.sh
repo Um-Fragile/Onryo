@@ -147,15 +147,24 @@ case "$ACTION" in
     # (Re)start hostapd and dnsmasq after ap-setup has configured the iface.
     log "ap-start-daemons"
     systemctl reset-failed onryo-hostapd onryo-dnsmasq 2>/dev/null || true
-    systemctl restart onryo-hostapd
-    systemctl restart onryo-dnsmasq
+    # --no-block + our own wait: never let a queued systemd job hang this helper (the
+    # caller has a 30s timeout) and report the real state/reason ourselves.
+    systemctl restart --no-block onryo-hostapd
+    systemctl restart --no-block onryo-dnsmasq
     echo 1 > /proc/sys/net/ipv4/ip_forward
-    # Type=simple units report "started" even if hostapd dies a moment later;
-    # verify, and surface the real reason instead of a silent "AP missing".
+    # Type=simple units report "started" even if hostapd dies a moment later: wait up to
+    # ~15s for both to be active, then require them to STAY active for 2s more.
+    for ((i=0; i<30; i++)); do
+      A=$(systemctl is-active onryo-hostapd 2>/dev/null || true)
+      D=$(systemctl is-active onryo-dnsmasq 2>/dev/null || true)
+      [[ "$A" == active && "$D" == active ]] && break
+      [[ "$A" == failed || "$D" == failed ]] && break
+      sleep 0.5
+    done
     sleep 2
     for U in onryo-hostapd onryo-dnsmasq; do
       if ! systemctl is-active --quiet "$U"; then
-        log "$U failed to stay running:"
+        log "$U failed to stay running (state: $(systemctl is-active "$U" 2>/dev/null || true)):"
         journalctl -u "$U" -n 8 --no-pager 2>&1 | tail -8 >&2 || true
         exit 1
       fi

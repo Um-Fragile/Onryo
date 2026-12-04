@@ -1,7 +1,11 @@
 [Unit]
 Description=Onryo access point (hostapd)
 Documentation=man:hostapd(8)
-After=onryo-netmgr.service
+# NO After=onryo-netmgr.service here, on purpose: onryo-netmgr (a one-shot) is what
+# starts this unit while it is itself still 'activating'. An After= on it makes systemd
+# hold this unit's start job until netmgr finishes, and netmgr is waiting for this job
+# -> deadlock until the helper's 30s timeout fails netmgr (the AP then comes up late,
+# with netmgr marked failed). PartOf= is fine: it only propagates stop/restart.
 PartOf=onryo-netmgr.service
 
 [Service]

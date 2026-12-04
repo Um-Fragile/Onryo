@@ -19,7 +19,12 @@ set -uo pipefail
 LOG="/var/log/onryo/netmgr.log"
 mkdir -p "$(dirname "$LOG")"
 
-log() { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) [netmgr] $*" | tee -a "$LOG"; }
+# Under systemd stdout is ALREADY appended to $LOG (StandardOutput=append:), so only tee
+# when run by hand -- teeing as well wrote every line twice.
+log() {
+  local line; line="$(date -u +%Y-%m-%dT%H:%M:%SZ) [netmgr] $*"
+  if [[ -t 1 ]]; then echo "$line" | tee -a "$LOG"; else echo "$line"; fi
+}
 
 ONRYO_HOME="${ONRYO_HOME:-/opt/onryo}"
 ROLES_FILE="/etc/onryo/network-roles.json"
@@ -202,6 +207,18 @@ def nm_running():
     return r.returncode == 0 and r.stdout.strip() == "running"
 
 
+def nm_connection(iface):
+    """Name of the NetworkManager connection currently active on *iface*, else ''."""
+    r = subprocess.run(["nmcli", "-t", "-f", "DEVICE,STATE,CONNECTION", "device"], capture_output=True, text=True)
+    if r.returncode != 0:
+        return ""
+    for ln in r.stdout.splitlines():
+        parts = ln.split(":", 2)
+        if len(parts) == 3 and parts[0] == iface and parts[1] == "connected":
+            return parts[2]
+    return ""
+
+
 def nm_prepare(iface):
     """Make sure NetworkManager is up, Wi-Fi is on and it manages *iface*
     (on Ubuntu Server netplan/networkd may otherwise own or ignore it)."""
@@ -224,8 +241,14 @@ def nm_prepare(iface):
 for role_name, iface in wireless_candidates:
     connected = False
     usable = [n for n in wifi_sorted if n.get("enabled", True) and n.get("ssid")]
-    if not usable:
-        print(f"[netmgr] ({role_name}) No saved Wi-Fi networks (empty SSID list) - add one in the web GUI")
+    conn = nm_connection(iface)
+    if conn:
+        # NetworkManager already has this adapter connected (e.g. a profile created with
+        # nmcli/the installer): leave it alone instead of tearing it down and reconnecting.
+        print(f"[netmgr] ({role_name}) {iface} is already connected via NetworkManager ('{conn}') - leaving it as is")
+        connected = True
+    elif not usable:
+        print(f"[netmgr] ({role_name}) No saved Wi-Fi networks (empty SSID list) and {iface} is not connected - add one in the web GUI")
     elif nm_prepare(iface):
         run("nmcli", "device", "wifi", "rescan", "ifname", iface)
         time.sleep(4)

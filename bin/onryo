@@ -488,12 +488,15 @@ AP_CAUSES = [
      "Try 2.4 GHz channel 6, and set the correct country code."),
     (r"HT capability|VHT capability|ht_capab|Invalid .*capab",
      "The adapter rejected the HT/VHT capabilities in the config - use 2.4 GHz HT20 (the AP fallback does this)."),
-    (r"Interface initialization failed|Could not connect to hostapd|failed to initialize",
+    (r"Interface initialization failed|Could not connect to hostapd|failed to initialize|Unable to setup interface",
      "hostapd could not initialise the interface - see the hostapd debug lines below for the first error."),
     (r"Operation not permitted|RF-kill|Soft blocked: yes|Hard blocked: yes",
      "The radio is blocked (rfkill). Run: sudo rfkill unblock wifi"),
     (r"Device or resource busy|resource busy",
      "Something else (NetworkManager, wpa_supplicant, another hostapd) holds the interface."),
+    (r"timed out after \d+ seconds",
+     "A helper command timed out. hostapd/dnsmasq were started but systemd did not finish the job in time "
+     "(an ordering deadlock between onryo-netmgr and onryo-hostapd in older versions - update Onryo)."),
     (r"No such device|not found / not a wireless device",
      "The AP interface doesn't exist - the adapter isn't present or its driver isn't loaded."),
 ]
@@ -518,6 +521,8 @@ def diag():
     import time
     is_root = os.geteuid() == 0
     out = []
+    evidence = []     # ONLY real logs / live output feed the "likely cause" matcher; scanning the whole
+                      # report matched our own config dump (ht_capab=...) and gave a false verdict
     out.append(f"Onryo diagnostic report  {time.strftime('%Y-%m-%d %H:%M:%S')}  (root={is_root})")
 
     _sec(out, "versions")
@@ -538,7 +543,7 @@ def diag():
         out.append("!! no present adapter has the 'ap' role - the AP is never started (assign one on the Network page)")
 
     _sec(out, "radio state")
-    _cmd(out, "rfkill", "list")
+    evidence.append(_cmd(out, "rfkill", "list"))
     _cmd(out, "iw", "reg", "get")
     _cmd(out, "nmcli", "-t", "-f", "DEVICE,TYPE,STATE,CONNECTION", "device")
 
@@ -554,12 +559,15 @@ def diag():
         m = re.search(r"wiphy (\d+)", info)
         if re.search(r"type monitor", info):
             out.append("!! interface is in MONITOR mode - an AP cannot run there (the helper switches it back to managed)")
+            evidence.append("interface in monitor mode")
         if m:
             _, phy_text, _ = run("iw", "phy", f"phy{m.group(1)}", "info", timeout=20)
             modes = re.search(r"Supported interface modes:(.*?)\n\t[A-Za-z]", phy_text, re.S)
             out.append("supported interface modes: " + (" ".join(modes.group(1).split()) if modes else "?"))
             has_ap = bool(modes and re.search(r"\* AP\b", modes.group(1)))
             out.append("AP mode supported by driver: " + ("YES" if has_ap else "NO  <--- this alone prevents any AP"))
+            if not has_ap:
+                evidence.append("AP mode supported by driver: NO")
             comb = re.search(r"valid interface combinations:(.*?)\n\t[A-Za-z]", phy_text, re.S)
             if comb:
                 out.append("interface combinations: " + " ".join(comb.group(1).split()))
@@ -594,13 +602,15 @@ def diag():
         _cmd(out, "systemctl", "is-active", u)
 
     _sec(out, "logs")
-    _cmd(out, "journalctl", "-u", "onryo-netmgr", "-u", "onryo-hostapd", "-u", "onryo-dnsmasq", "-b",
-         "--no-pager", "-o", "cat", tail=60, timeout=20)
+    evidence.append(_cmd(out, "journalctl", "-u", "onryo-netmgr", "-u", "onryo-hostapd", "-u", "onryo-dnsmasq", "-b",
+                         "--no-pager", "-o", "cat", tail=60, timeout=20))
     for f in ("netmgr.log", "helper.log"):
         p = LOG_DIR / f
         out.append(f"--- tail {p}")
         try:
-            out.append("\n".join(p.read_text(errors="replace").splitlines()[-30:]))
+            txt = "\n".join(p.read_text(errors="replace").splitlines()[-30:])
+            out.append(txt)
+            evidence.append(txt)
         except Exception as exc:
             out.append(f"(cannot read: {exc})")
 
@@ -619,6 +629,7 @@ def diag():
         rc, o, e = run("timeout", "6", "hostapd", "-dd", str(ETC / "hostapd-ap.conf"), timeout=20)
         hostapd_out = (o + "\n" + e).strip()
         out.append("\n".join(hostapd_out.splitlines()[-45:]))
+        evidence.append(hostapd_out)
         if was_active:
             run("systemctl", "start", "onryo-hostapd.service", "onryo-dnsmasq.service", timeout=30)
     elif ap_iface and not is_root:
@@ -626,8 +637,13 @@ def diag():
         out.append("(re-run with sudo for the hostapd live test: sudo onryo -diag)")
 
     # ---- verdict
-    blob = "\n".join(out)
+    blob = "\n".join(evidence)
     causes = [why for rx, why in AP_CAUSES if re.search(rx, blob, re.I)]
+    # an AP that is actually up right now is the most important finding of all
+    if ap_iface and re.search(r"type AP", "\n".join(out)) and "AP-ENABLED" in blob:
+        causes.insert(0, "The AP is actually UP (hostapd reaches AP-ENABLED). If onryo-netmgr is 'failed', "
+                         "the failure is in the network setup around it, not in the radio - read the "
+                         "'[netmgr] ERROR' line in netmgr.log above (e.g. a helper timeout).")
     _sec(out, "LIKELY CAUSE")
     if causes:
         for why in dict.fromkeys(causes):
