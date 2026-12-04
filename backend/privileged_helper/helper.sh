@@ -193,31 +193,46 @@ pt_filter() {         # validated BPF filter from the config ('' = capture every
   printf '%s' "$F"
 }
 
+pt_dhcp_client() {   # which DHCP client is installed: dhclient | dhcpcd | udhcpc | none
+  local c
+  for c in dhclient dhcpcd udhcpc; do command -v "$c" >/dev/null 2>&1 && { echo "$c"; return 0; }; done
+  echo none
+}
+
 pt_write_dhclient_script() {
   local S="$PT_RUN/onryo-pt-dhclient-script"
   cat > "$S" <<'DHS'
 #!/bin/bash
-# Onryo pentest uplink: dhclient-script replacement. It runs INSIDE the pentest namespace and only
-# configures that namespace. It never touches the host's resolv.conf / resolved / NetworkManager.
+# Onryo pentest uplink: DHCP hook for dhclient, dhcpcd AND udhcpc. It runs INSIDE the pentest namespace
+# and only configures that namespace. It never touches the host's resolv.conf / resolved / NetworkManager.
 NSETC="__NSETC__"
-case "$reason" in
-  BOUND|RENEW|REBIND|REBOOT)
-    [[ "$new_ip_address" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || exit 0
+EV="${reason:-$1}"                      # dhclient/dhcpcd: $reason   udhcpc: first argument
+IP="${new_ip_address:-$ip}"
+MASK="${new_subnet_mask:-$subnet}"
+CIDR="$new_subnet_cidr"
+RT="${new_routers:-$router}"
+DNS="${new_domain_name_servers:-$dns}"
+V4='^([0-9]{1,3}\.){3}[0-9]{1,3}$'
+case "$EV" in
+  BOUND|RENEW|REBIND|REBOOT|bound|renew)
+    [[ "$IP" =~ $V4 ]] || exit 0
     PFX=24
-    [[ "$new_subnet_mask" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && \
-      PFX=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_network("0.0.0.0/"+sys.argv[1]).prefixlen)' "$new_subnet_mask" 2>/dev/null || echo 24)
-    ip -4 addr replace "$new_ip_address/$PFX" dev "$interface"
-    for r in $new_routers; do
-      [[ "$r" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && { ip route replace default via "$r" dev "$interface"; break; }
+    if [[ "$CIDR" =~ ^[0-9]{1,2}$ ]]; then PFX=$CIDR
+    elif [[ "$MASK" =~ $V4 ]]; then
+      PFX=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_network("0.0.0.0/"+sys.argv[1]).prefixlen)' "$MASK" 2>/dev/null || echo 24)
+    fi
+    ip -4 addr replace "$IP/$PFX" dev "$interface"
+    for r in $RT; do
+      [[ "$r" =~ $V4 ]] && { ip route replace default via "$r" dev "$interface"; break; }
     done
     mkdir -p "$NSETC"
     : > "$NSETC/resolv.conf.new"
-    for d in $new_domain_name_servers; do
-      [[ "$d" =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] && echo "nameserver $d" >> "$NSETC/resolv.conf.new"
+    for d in $DNS; do
+      [[ "$d" =~ $V4 ]] && echo "nameserver $d" >> "$NSETC/resolv.conf.new"
     done
     mv -f "$NSETC/resolv.conf.new" "$NSETC/resolv.conf"
     ;;
-  EXPIRE|FAIL|RELEASE|STOP)
+  EXPIRE|FAIL|RELEASE|STOP|deconfig|leasefail|nak)
     ip -4 addr flush dev "$interface" scope global 2>/dev/null
     ip route flush dev "$interface" 2>/dev/null
     ;;
@@ -229,6 +244,26 @@ DHS
   printf '%s' "$S"
 }
 
+# pt_run_dhcp <iface>: run whichever DHCP client exists, inside the namespace, with our own hook script
+pt_run_dhcp() {
+  local IFACE="$1" CLIENT DS PID="$PT_RUN/onryo-pt-dhclient.pid"
+  CLIENT=$(pt_dhcp_client)
+  DS=$(pt_write_dhclient_script)
+  case "$CLIENT" in
+    dhclient)
+      timeout 45 ip netns exec "$PT_NS" dhclient -1 -q -pf "$PID" -lf "$PT_RUN/onryo-pt-dhclient.leases" -sf "$DS" "$IFACE" >/dev/null 2>&1 || true ;;
+    dhcpcd)
+      timeout 45 ip netns exec "$PT_NS" dhcpcd -4 -q -w -c "$DS" "$IFACE" >/dev/null 2>&1 || true ;;
+    udhcpc)
+      timeout 45 ip netns exec "$PT_NS" udhcpc -i "$IFACE" -t 8 -T 3 -s "$DS" -p "$PID" >/dev/null 2>&1 || true ;;
+    *)
+      log "WARN: no DHCP client is installed (dhcpcd-base, udhcpc or isc-dhcp-client) - set a static address, or: sudo apt install dhcpcd-base"
+      return 1 ;;
+  esac
+  printf '%s' "$CLIENT" > "$PT_RUN/onryo-pt-dhcp-client"
+  return 0
+}
+
 # pt_teardown: best-effort, idempotent; always leaves the adapter back in the host namespace
 pt_teardown() {
   local MODE IFACE PHY
@@ -237,6 +272,7 @@ pt_teardown() {
   case "$MODE" in
     join)
       pt_kill_pidfile "$PT_RUN/onryo-pt-dhclient.pid"
+      [[ -n "$IFACE" ]] && ip netns exec "$PT_NS" dhcpcd -k "$IFACE" 2>/dev/null || true
       pt_kill_pidfile "$PT_RUN/onryo-pt-wpa.pid"
       if [[ -n "$IFACE" ]]; then
         if [[ -n "$PHY" ]]; then
@@ -246,7 +282,7 @@ pt_teardown() {
         fi
       fi
       ip netns del "$PT_NS" 2>/dev/null || true
-      rm -rf "$PT_NSETC" "$PT_RUN/onryo-pt-wpa" "$PT_RUN/onryo-pt-dhclient-script"
+      rm -rf "$PT_NSETC" "$PT_RUN/onryo-pt-wpa" "$PT_RUN/onryo-pt-dhclient-script" "$PT_RUN/onryo-pt-dhcp-client"
       ;;
     monitor)
       if [[ -n "$IFACE" && -d "/sys/class/net/$IFACE" ]]; then
@@ -664,10 +700,10 @@ EOF
       [[ $OK -eq 1 ]] || { log "ERROR: could not join the Wi-Fi network within 30s (wrong password, out of range, or unsupported security)"; pt_teardown; exit 1; }
     fi
     if [[ "$DHCP" == 1 ]]; then
-      DS=$(pt_write_dhclient_script)
-      timeout 45 ip netns exec "$PT_NS" dhclient -1 -q -pf "$PT_RUN/onryo-pt-dhclient.pid" -lf "$PT_RUN/onryo-pt-dhclient.leases" -sf "$DS" "$IFACE" >/dev/null 2>&1 || true
-      if ! ip netns exec "$PT_NS" ip -4 -o addr show dev "$IFACE" scope global 2>/dev/null | grep -q inet; then
-        log "WARN: connected, but DHCP gave no address within 45s - traffic can still be captured; set a static address if the network has no DHCP"
+      if pt_run_dhcp "$IFACE"; then
+        if ! ip netns exec "$PT_NS" ip -4 -o addr show dev "$IFACE" scope global 2>/dev/null | grep -q inet; then
+          log "WARN: connected, but DHCP gave no address within 45s - traffic can still be captured; set a static address if the network has no DHCP"
+        fi
       fi
     else
       ip netns exec "$PT_NS" ip addr replace "$SIP/$SPFX" dev "$IFACE"
@@ -689,21 +725,28 @@ EOF
       MODE=$(pt_state mode); IFACE=$(pt_state iface)
       echo "up=1"; echo "mode=$MODE"; echo "iface=$IFACE"
       if [[ "$MODE" == join ]]; then
-        ST=$(wpa_cli -p "$PT_RUN/onryo-pt-wpa" -i "$IFACE" status 2>/dev/null | sed -n 's/^wpa_state=//p;s/^ssid=/ssid=/p' | tr '\n' ' ')
-        echo "wifi=${ST}"
-        echo "addr=$(ip netns exec "$PT_NS" ip -4 -o addr show dev "$IFACE" scope global 2>/dev/null | awk '{print $4; exit}')"
-        echo "gateway=$(ip netns exec "$PT_NS" ip -4 route show default 2>/dev/null | awk '{print $3; exit}')"
+        if [[ -n "$(pt_state phy)" ]]; then
+          ST=$(wpa_cli -p "$PT_RUN/onryo-pt-wpa" -i "$IFACE" status 2>/dev/null | sed -n 's/^wpa_state=//p;s/^ssid=/ssid=/p' | tr '\n' ' ' || true)
+          echo "wifi=${ST}"
+        else
+          echo "wifi=wired"
+        fi
+        echo "addr=$(ip netns exec "$PT_NS" ip -4 -o addr show dev "$IFACE" scope global 2>/dev/null | awk '{print $4; exit}' || true)"
+        echo "gateway=$(ip netns exec "$PT_NS" ip -4 route show default 2>/dev/null | awk '{print $3; exit}' || true)"
       else
-        echo "channel=$(iw dev "$IFACE" info 2>/dev/null | awk '/channel/{print $2; exit}')"
+        echo "channel=$(iw dev "$IFACE" info 2>/dev/null | awk '/channel/{print $2; exit}' || true)"
       fi
     else
       echo "up=0"
     fi
     echo "capture=$(systemctl is-active "$PT_UNIT" 2>/dev/null || true)"
+    echo "dhcp_client=$(pt_dhcp_client)"
+    echo "tcpdump=$(command -v tcpdump >/dev/null 2>&1 && echo yes || echo no)"
     ;;
 
   pentest-capture-start)
     [[ -f "$PT_STATE" ]] || { log "ERROR: bring the pentest uplink up first"; exit 1; }
+    command -v tcpdump >/dev/null 2>&1 || { log "ERROR: tcpdump is not installed - run: sudo apt install tcpdump"; exit 1; }
     systemctl is-active --quiet "$PT_UNIT" 2>/dev/null && { log "ERROR: a capture is already running"; exit 1; }
     IFACE=$(pt_state iface); pt_role_ok "$(pt_state mac)" || { log "DENIED: the pentest role was removed from this adapter"; exit 1; }
     FILTER=$(pt_filter) || exit 1
@@ -736,6 +779,7 @@ EOF
   pentest-peek)
     # a few seconds of live traffic (headers only) for the GUI
     [[ -f "$PT_STATE" ]] || { log "ERROR: bring the pentest uplink up first"; exit 1; }
+    command -v tcpdump >/dev/null 2>&1 || { log "ERROR: tcpdump is not installed - run: sudo apt install tcpdump"; exit 1; }
     IFACE=$(pt_state iface); pt_role_ok "$(pt_state mac)" || { log "DENIED: no pentest role"; exit 1; }
     FILTER=$(pt_filter) || exit 1
     pt_exec_prefix

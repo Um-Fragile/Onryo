@@ -91,13 +91,35 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
   hostapd dnsmasq \
   iw rfkill wpasupplicant \
   iptables \
-  tcpdump isc-dhcp-client \
   network-manager \
   udev \
   iproute2 iputils-ping \
   curl wget git \
   build-essential \
   --no-install-recommends
+
+# ---- Optional packages (pentest uplink) ---------------------------------------
+# NEVER part of the required list above: a package that does not exist on this Ubuntu release (e.g.
+# isc-dhcp-client was dropped from newer releases) must not abort the whole install.
+install_optional() {      # install_optional <label> <pkg> [<pkg> ...]  -> installs the FIRST package that exists
+  local label="$1" pkg; shift
+  for pkg in "$@"; do
+    dpkg -s "$pkg" >/dev/null 2>&1 && { log "$label: $pkg already installed"; return 0; }
+  done
+  for pkg in "$@"; do
+    if apt-cache show "$pkg" >/dev/null 2>&1 && apt-cache policy "$pkg" 2>/dev/null | grep -q 'Candidate: [^(]'; then
+      if DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "$pkg"; then
+        log "$label: installed $pkg"; return 0
+      fi
+    fi
+  done
+  log "WARN: $label: none of ($*) could be installed - the related feature will be limited (see the web GUI)."
+  return 1
+}
+install_optional "Packet capture (tcpdump)" tcpdump || true
+# DHCP client for the pentest uplink's isolated namespace. The helper supports dhclient, dhcpcd and
+# udhcpc, so any one of them is enough; a static address works without any of them.
+install_optional "DHCP client for the pentest uplink" dhcpcd-base udhcpc isc-dhcp-client dhcpcd || true
 
 # ---- Wireless adapter drivers (TP-Link Archer T3U/Nano, ALFA AWUS036ACH/AC,
 #      ALFA AWUS036AXM/AXML) -------------------------------------------------
