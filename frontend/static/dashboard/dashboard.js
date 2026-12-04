@@ -82,7 +82,7 @@ async function populateWidgets() {
   } catch {}
 
   // System resources, temperature and battery all come from ONE request.
-  const needRes = ['system_resources', 'temperature', 'battery']
+  const needRes = ['system_resources', 'temperature', 'battery', 'disk_space']
     .some(k => document.getElementById('wval-' + k));
   if (needRes) {
     let res = null;
@@ -104,7 +104,9 @@ async function populateWidgets() {
         const mem = res.memory && res.memory.percent != null ? res.memory.percent : null;
         const t = res.temperature_summary || {};
         const temp = t.available && t.cpu_c != null ? ` · ${Math.round(t.cpu_c)}°C` : '';
-        resEl.textContent = `CPU ${fmt(cpu)}% · RAM ${fmt(mem)}% · ${fmt(disk.percent)}% disk${temp}`;
+        // prefer the pool-aware figure (on ZFS the per-dataset number is misleading)
+        const ds = res.disk_summary && res.disk_summary.available && res.disk_summary.mounts.find(m => m.mountpoint === '/');
+        resEl.textContent = `CPU ${fmt(cpu)}% · RAM ${fmt(mem)}% · ${fmt(ds ? ds.percent : disk.percent)}% disk${temp}`;
       }
     }
 
@@ -129,6 +131,35 @@ async function populateWidgets() {
             t.sensors.slice(0, 5).map(x =>
               `<div><span style="color:${colors[x.level] || ''}">●</span> ${esc(x.chip)}${x.label && x.label !== x.chip ? ' ' + esc(x.label) : ''}: ${Math.round(x.current)}°C</div>`
             ).join('');
+        }
+      }
+    }
+
+    const diskEl = document.getElementById('wval-disk_space');
+    if (diskEl) {
+      const d = res && res.disk_summary;
+      const det = document.getElementById('wdet-disk_space');
+      const colors = {ok: 'var(--success, #3fb950)', warm: 'var(--warning, #d29922)', hot: 'var(--danger, #f85149)'};
+      const esc = (x) => String(x).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      const size = (b) => {
+        const u = ['B', 'KB', 'MB', 'GB', 'TB', 'PB']; let i = 0, v = b;
+        while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+        return `${v >= 100 || i < 3 ? Math.round(v) : v.toFixed(1)} ${u[i]}`;
+      };
+      const bar = (pct, lvl) => `<div style="height:6px;border-radius:3px;background:var(--border);overflow:hidden;margin:.2rem 0 .35rem"><div style="height:100%;width:${Math.min(100, pct)}%;background:${colors[lvl] || colors.ok}"></div></div>`;
+      if (!d || !d.available) {
+        diskEl.textContent = '—';
+        diskEl.style.color = '';
+        if (det) det.textContent = d && d.error ? d.error : 'Disk information is unavailable.';
+      } else {
+        diskEl.textContent = `${size(d.used)} / ${size(d.total)}`;
+        diskEl.style.color = colors[d.level] || '';
+        diskEl.title = `${size(d.free)} free in total`;
+        if (det) {
+          det.innerHTML = `<div>${size(d.free)} free &middot; ${d.percent}% used</div>${bar(d.percent, d.level)}` +
+            d.mounts.slice(0, 5).map(m =>
+              `<div title="${esc(m.device)} (${esc(m.fstype)})"><span style="color:${colors[m.level] || ''}">●</span> ${esc(m.mountpoint)}: ${size(m.used)} / ${size(m.total)} (${m.percent}%) &middot; ${size(m.free)} free</div>`
+            ).join('') + (d.mounts.length > 5 ? `<div>+ ${d.mounts.length - 5} more</div>` : '');
         }
       }
     }

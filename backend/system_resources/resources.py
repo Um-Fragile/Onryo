@@ -92,6 +92,107 @@ def get_disk() -> list[dict[str, Any]]:
     return partitions
 
 
+_PSEUDO_FS = {"squashfs", "tmpfs", "devtmpfs", "overlay", "iso9660", "udf", "ramfs", "proc", "sysfs", "cgroup", "cgroup2",
+              "efivarfs", "autofs", "nsfs", "bpf", "tracefs", "fuse.lxcfs", "fuse.gvfsd-fuse", "fusectl", "configfs",
+              "debugfs", "securityfs", "pstore", "mqueue", "hugetlbfs", "binfmt_misc"}
+_SKIP_MOUNT_PREFIXES = ("/snap", "/var/snap", "/var/lib/docker", "/var/lib/containers", "/run", "/sys", "/proc", "/dev")
+
+
+def _zpool_sizes() -> dict[str, tuple[int, int, int]]:
+    """{pool: (size, alloc, free)} in bytes from `zpool list` (works unprivileged), or {}."""
+    import shutil
+    import subprocess
+    if not shutil.which("zpool"):
+        return {}
+    try:
+        r = subprocess.run(["zpool", "list", "-Hp", "-o", "name,size,alloc,free"], capture_output=True, text=True, timeout=5)
+    except Exception:
+        return {}
+    out = {}
+    if r.returncode == 0:
+        for ln in r.stdout.splitlines():
+            p = ln.split("\t")
+            if len(p) == 4 and all(x.isdigit() for x in p[1:]):
+                out[p[0]] = (int(p[1]), int(p[2]), int(p[3]))
+    return out
+
+
+def get_disk_summary(warn: float = 80.0, crit: float = 90.0) -> dict[str, Any]:
+    """Dashboard disk summary: every REAL filesystem once (no snap/loop/tmpfs/container-overlay
+    mounts, bind mounts of the same device collapsed), with the combined total/used/free in bytes."""
+    if not _HAS_PSUTIL:
+        return {"available": False, "error": "psutil is not installed"}
+    mounts: list[dict[str, Any]] = []
+    seen_dev: set[str] = set()
+    seen_usage: set[tuple[int, int, int]] = set()
+    try:
+        parts = psutil.disk_partitions(all=False)
+    except Exception as exc:
+        return {"available": False, "error": str(exc)}
+    pools = _zpool_sizes()
+    zfs_seen: dict[str, dict[str, Any]] = {}
+    for part in parts:
+        if part.fstype in _PSEUDO_FS or part.mountpoint.startswith(_SKIP_MOUNT_PREFIXES):
+            continue
+        if part.fstype == "zfs":
+            # one entry per POOL, not per dataset (every dataset reports its own usage + the pool's free space)
+            pool = part.device.split("/")[0]
+            cur = zfs_seen.get(pool)
+            if cur is None or len(part.mountpoint) < len(cur["mountpoint"]):
+                zfs_seen[pool] = {"mountpoint": part.mountpoint, "device": pool}
+            continue
+        if part.device in seen_dev:
+            continue
+        try:
+            u = psutil.disk_usage(part.mountpoint)
+        except (PermissionError, OSError):
+            continue
+        key = (u.total, u.used, u.free)
+        if u.total <= 0 or key in seen_usage:       # btrfs/zfs subvolumes report the same pool repeatedly
+            continue
+        seen_dev.add(part.device)
+        seen_usage.add(key)
+        pct = round(100.0 * u.used / (u.used + u.free), 1) if (u.used + u.free) else 0.0
+        mounts.append({
+            "mountpoint": part.mountpoint, "device": part.device, "fstype": part.fstype,
+            "total": u.total, "used": u.used, "free": u.free, "percent": pct,
+            "level": "hot" if pct >= crit else "warm" if pct >= warn else "ok",
+        })
+    for pool, info in zfs_seen.items():
+        if pool in pools:
+            size, alloc, free_ = pools[pool]
+            total, used, free = size, alloc, free_
+        else:                                   # no zpool tool: best estimate from the mounted datasets of the pool
+            try:
+                us = [psutil.disk_usage(p.mountpoint) for p in parts if p.fstype == "zfs" and p.device.split("/")[0] == pool]
+            except (PermissionError, OSError):
+                continue
+            used = sum(x.used for x in us)
+            free = min(x.free for x in us)
+            total = used + free
+        if total <= 0:
+            continue
+        pct = round(100.0 * used / (used + free), 1) if (used + free) else 0.0
+        mounts.append({
+            "mountpoint": info["mountpoint"], "device": f"zpool {pool}", "fstype": "zfs", "name": pool,
+            "total": total, "used": used, "free": free, "percent": pct,
+            "level": "hot" if pct >= crit else "warm" if pct >= warn else "ok",
+        })
+    if not mounts:
+        return {"available": False, "error": "No disks found"}
+    mounts.sort(key=lambda m: (m["mountpoint"] != "/", -m["total"]))
+    total = sum(m["total"] for m in mounts)
+    used = sum(m["used"] for m in mounts)
+    free = sum(m["free"] for m in mounts)
+    pct = round(100.0 * used / (used + free), 1) if (used + free) else 0.0
+    worst = max(mounts, key=lambda m: m["percent"])
+    return {
+        "available": True, "total": total, "used": used, "free": free, "percent": pct,
+        "level": "hot" if worst["percent"] >= crit else "warm" if worst["percent"] >= warn else "ok",
+        "warn_percent": warn, "crit_percent": crit, "mounts": mounts,
+    }
+
+
 _CPU_CHIPS = ("coretemp", "k10temp", "zenpower", "cpu_thermal", "cpu-thermal", "soc_thermal", "x86_pkg_temp")
 _CPU_PREFERRED_LABELS = ("package id 0", "tctl", "tdie", "cpu")
 
@@ -262,6 +363,7 @@ def get_all() -> dict[str, Any]:
         "battery": get_battery(),
         "temperatures": get_temperatures(),
         "temperature_summary": get_temperature_summary(),
+        "disk_summary": get_disk_summary(),
         "network_io": get_network_io(),
         "top_processes": get_top_processes(),
     }
