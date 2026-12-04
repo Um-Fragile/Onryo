@@ -276,6 +276,8 @@ textarea.form-input { min-height: 200px; font-family: monospace; resize: vertica
 /* ============================================================
    Login page
    ============================================================ */
+/* <body> is a flex row: without flex:1 the login container shrinks to its content and sticks to the left edge */
+#page-login { flex: 1; min-width: 0; }
 .login-wrap {
   display: flex;
   align-items: center;
