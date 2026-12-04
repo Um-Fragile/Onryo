@@ -341,7 +341,7 @@ def status():
     print()
 
     # ---- pentest uplink (isolated 2nd uplink) ----
-    print(c("Pentest uplink (isolated 2nd uplink)", "1"))
+    print(c("Pentest", "1"))
     try:
         pcfg = json.loads((ETC / "pentest-uplink.json").read_text())
     except Exception:
@@ -537,7 +537,7 @@ def stop():
     for h in ("/opt/onryo/backend/privileged_helper/helper.sh",):
         if os.path.exists("/run/onryo-pt.state") and os.path.exists(h):
             rc, _, _ = run(h, "pentest-down", timeout=60)
-            print(f"  [{OK if rc == 0 else BAD}] pentest uplink down")
+            print(f"  [{OK if rc == 0 else BAD}] pentest down")
     for u in order:
         i = unit_info(u)
         if i.get("LoadState") != "loaded" or i.get("ActiveState") in ("inactive", "failed"):

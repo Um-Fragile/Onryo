@@ -296,7 +296,7 @@ try:
     from pentest_net.pentest_net import autostart as _pt_autostart
     print("[netmgr] " + _pt_autostart())
 except Exception as exc:
-    print(f"[netmgr] WARN: pentest uplink autostart skipped: {exc}")
+    print(f"[netmgr] WARN: pentest autostart skipped: {exc}")
 
 if FAILED:
     print("[netmgr] Setup finished WITH FAILURES: " + ", ".join(FAILED))

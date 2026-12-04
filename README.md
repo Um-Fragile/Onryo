@@ -190,7 +190,7 @@ Theme preference is saved in localStorage.
 
 The API docs live at http://localhost:8080/docs.
 
-## Pentest uplink (isolated 2nd uplink)
+## Pentest
 
 Sidebar > **Pentest**. Uses the adapter with the `pentest` role and never touches the main
 uplink, the Onryo access point, their routes, DNS, NAT or firewall. Off by default.

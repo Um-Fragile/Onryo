@@ -665,7 +665,7 @@ EOF
     IFACE="${1:-}"; MODE="${2:-}"
     [[ "$IFACE" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || { log "DENIED: bad iface"; exit 1; }
     [[ "$MODE" == join || "$MODE" == monitor ]] || { log "DENIED: bad pentest mode"; exit 1; }
-    [[ -f "$PT_STATE" ]] && { log "ERROR: the pentest uplink is already up ($(pt_state mode) on $(pt_state iface)) - bring it down first"; exit 1; }
+    [[ -f "$PT_STATE" ]] && { log "ERROR: pentest is already up ($(pt_state mode) on $(pt_state iface)) - bring it down first"; exit 1; }
     [[ -d "/sys/class/net/$IFACE" ]] || { log "ERROR: interface $IFACE does not exist (is the adapter plugged in / its driver loaded?)"; exit 1; }
     MAC=$(<"/sys/class/net/$IFACE/address")
     pt_role_ok "$MAC" || { log "DENIED: $IFACE ($MAC) does not have the 'pentest' role - the AP, uplink and client adapters are never touched"; exit 1; }
@@ -686,7 +686,7 @@ EOF
         iw dev "$IFACE" set channel "$CHAN" "$WIDTH" 2>/dev/null || log "WARN: could not set channel $CHAN $WIDTH (not allowed by the regulatory domain or the driver); capturing on the current channel"
       fi
       printf 'mode=monitor\niface=%s\nmac=%s\n' "$IFACE" "$MAC" > "$PT_STATE"
-      log "pentest uplink: $IFACE is in monitor mode (passive; nothing is transmitted)"
+      log "pentest: $IFACE is in monitor mode (passive; nothing is transmitted)"
       exit 0
     fi
 
@@ -738,7 +738,7 @@ EOF
       : > "$PT_NSETC/resolv.conf"
       for D in $SDNS; do echo "nameserver $D" >> "$PT_NSETC/resolv.conf"; done
     fi
-    log "pentest uplink: $IFACE joined in namespace $PT_NS (isolated from the main uplink and the AP)"
+    log "pentest: $IFACE joined in namespace $PT_NS (isolated from the main uplink and the AP)"
     ;;
 
   pentest-down)
@@ -772,7 +772,7 @@ EOF
     ;;
 
   pentest-capture-start)
-    [[ -f "$PT_STATE" ]] || { log "ERROR: bring the pentest uplink up first"; exit 1; }
+    [[ -f "$PT_STATE" ]] || { log "ERROR: bring pentest up first"; exit 1; }
     command -v tcpdump >/dev/null 2>&1 || { log "ERROR: tcpdump is not installed - run: sudo apt install tcpdump"; exit 1; }
     systemctl is-active --quiet "$PT_UNIT" 2>/dev/null && { log "ERROR: a capture is already running"; exit 1; }
     IFACE=$(pt_state iface); pt_role_ok "$(pt_state mac)" || { log "DENIED: the pentest role was removed from this adapter"; exit 1; }
@@ -805,7 +805,7 @@ EOF
 
   pentest-peek)
     # a few seconds of live traffic (headers only) for the GUI
-    [[ -f "$PT_STATE" ]] || { log "ERROR: bring the pentest uplink up first"; exit 1; }
+    [[ -f "$PT_STATE" ]] || { log "ERROR: bring pentest up first"; exit 1; }
     command -v tcpdump >/dev/null 2>&1 || { log "ERROR: tcpdump is not installed - run: sudo apt install tcpdump"; exit 1; }
     IFACE=$(pt_state iface); pt_role_ok "$(pt_state mac)" || { log "DENIED: no pentest role"; exit 1; }
     FILTER=$(pt_filter) || exit 1
