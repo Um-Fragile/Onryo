@@ -347,7 +347,7 @@ def status():
     except Exception:
         pcfg = {}
     if not pcfg.get("enabled"):
-        line(OK, "disabled (enable it on the Network page > Pentest Uplink)")
+        line(OK, "disabled (enable it on the Pentest page)")
     else:
         pstate = {}
         try:

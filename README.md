@@ -192,7 +192,7 @@ The API docs live at http://localhost:8080/docs.
 
 ## Pentest uplink (isolated 2nd uplink)
 
-Network page > **Pentest Uplink**. Uses the adapter with the `pentest` role and never touches the main
+Sidebar > **Pentest**. Uses the adapter with the `pentest` role and never touches the main
 uplink, the Onryo access point, their routes, DNS, NAT or firewall. Off by default.
 
 - **Join**: the adapter joins the target network (Wi-Fi or ethernet) inside its own network namespace

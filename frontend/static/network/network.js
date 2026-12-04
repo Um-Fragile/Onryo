@@ -98,7 +98,7 @@ const ROLE_INFO = {
   ap:         {label: 'ap - broadcasts the Onryo Wi-Fi',
                desc: "The adapter that CREATES the Onryo access point (SSID, password and channel are under 'Access point' below). Devices connect to it, get an IP from this server and (if enabled) internet via the uplink. Needs a driver that supports AP mode."},
   pentest:    {label: 'pentest - isolated 2nd uplink / monitor',
-               desc: "Reserved for inspecting traffic WITHOUT touching the main uplink or the access point. NetworkManager leaves it alone. On the Pentest Uplink tab it can join a network inside its own isolated namespace (own routes, DNS and firewall, nothing forwarded) or capture passively in monitor mode, and record traffic with tcpdump. Switched off until you enable it there."},
+               desc: "Reserved for inspecting traffic WITHOUT touching the main uplink or the access point. NetworkManager leaves it alone. On the Pentest page (sidebar) it can join a network inside its own isolated namespace (own routes, DNS and firewall, nothing forwarded) or capture passively in monitor mode, and record traffic with tcpdump. Switched off until you enable it there."},
   unassigned: {label: 'unassigned - not used',
                desc: "Onryo ignores this adapter."}
 };
@@ -284,7 +284,6 @@ async function renderNetwork() {
       <button class="subtab" id="subtab-adapters" onclick="showNetTab('adapters')">Adapters &amp; Wi-Fi</button>
       <button class="subtab" id="subtab-ap"       onclick="showNetTab('ap')">Access Point</button>
       <button class="subtab" id="subtab-apnet"    onclick="showNetTab('apnet')">AP Network (IP, DHCP, DNS, firewall)</button>
-      <button class="subtab" id="subtab-pentest"  onclick="showNetTab('pentest')">Pentest Uplink</button>
     </div>`);
   container.insertAdjacentHTML('beforeend', `
     <div id="net-ap-tab" hidden>
@@ -302,20 +301,18 @@ async function renderNetwork() {
         <button class="btn btn-ghost" style="margin-top:.5rem" onclick="loadAPClients()">Refresh Clients</button>
       </div>
     </div>
-    <div id="net-apnet-tab" hidden>Loading…</div>
-    <div id="net-pentest-tab" hidden>Loading…</div>`);
+    <div id="net-apnet-tab" hidden>Loading…</div>`);
   await Promise.all([loadAPConfig(), loadAPClients()]);
-  showNetTab(['adapters', 'ap', 'apnet', 'pentest'].includes(window._netTab) ? window._netTab : 'adapters');
+  showNetTab(['adapters', 'ap', 'apnet'].includes(window._netTab) ? window._netTab : 'adapters');
 }
 
 function showNetTab(name) {
   window._netTab = name;
-  for (const t of ['adapters', 'ap', 'apnet', 'pentest']) {
+  for (const t of ['adapters', 'ap', 'apnet']) {
     document.getElementById(`net-${t}-tab`)?.toggleAttribute('hidden', t !== name);
     document.getElementById(`subtab-${t}`)?.classList.toggle('active', t === name);
   }
   if (name === 'apnet') loadAPNetwork();
-  if (typeof pentestTabShown === 'function') pentestTabShown(name === 'pentest');
 }
 
 /* ============================================================

@@ -157,6 +157,7 @@ const Router = (() => {
     dashboard: { el: "page-dashboard", module: () => typeof renderDashboard === "function"  && renderDashboard()  },
     services:  { el: "page-services",  module: () => typeof renderServices  === "function"  && renderServices()   },
     network:   { el: "page-network",   module: () => typeof renderNetwork   === "function"  && renderNetwork()    },
+    pentest:   { el: "page-pentest",   module: () => typeof renderPentestPage === "function" && renderPentestPage()  },
     docker:    { el: "page-docker",    module: () => typeof renderDocker    === "function"  && renderDocker()     },
     system:    { el: "page-system",    module: () => typeof renderSystem    === "function"  && renderSystem()     },
   };
