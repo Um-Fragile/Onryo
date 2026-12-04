@@ -40,9 +40,8 @@ async function renderMegaPanel() {
 
   const cfg = st.config;
   const active = !!st.sync;
-  const pill = !st.logged_in ? ['stopped', 'not logged in']
-             : active ? ['running', 'syncing' + (st.sync.state ? ' – ' + st.sync.state : '')]
-             : ['stopped', 'sync disabled'];
+  const on = cfg.enabled || active;           // the switch follows the saved setting, not only what MEGAcmd lists
+  const pill = megaPill(st);
 
   let account;
   if (!st.logged_in) {
@@ -75,28 +74,67 @@ async function renderMegaPanel() {
         <div><label class="form-label">MEGA folder</label>
           <input id="mega-remote" class="form-input" style="width:200px" value="${megaEsc(cfg.remote_path)}" /></div>
         <button class="btn btn-ghost" onclick="megaSaveConfig()">Save folders</button>
-        <label class="toggle-switch" title="${active ? 'Disable sync' : 'Enable sync'}" style="margin-left:0.5rem">
-          <input type="checkbox" ${active ? 'checked' : ''} onchange="megaToggle(this.checked)">
+        <label class="toggle-switch" title="${on ? 'Disable sync' : 'Enable sync'}" style="margin-left:0.5rem">
+          <input type="checkbox" id="mega-toggle" ${on ? 'checked' : ''} onchange="megaToggle(this.checked)">
           <span class="toggle-slider"></span>
-        </label><span class="service-desc">${active ? 'Sync on' : 'Sync off'}</span>
+        </label><span class="service-desc" id="mega-toggle-label">${on ? 'Sync on' : 'Sync off'}</span>
       </div>
       ${warn ? `<div class="service-desc" style="color:var(--warning,#d29922);margin-top:0.4rem">${megaEsc(warn)}</div>` : ''}
+      <div id="mega-problem">${megaProblemHtml(st)}</div>
       ${pi.free_gb != null ? `<div class="service-desc" style="font-size:0.72rem;margin-top:0.25rem">Free space on that disk: ${pi.free_gb} GB</div>` : ''}`;
   }
 
   el.innerHTML = `<div class="service-section"><div class="section-heading">MEGA Sync</div>
     <div class="service-card" style="display:block">
-      <div class="service-name" style="margin-bottom:0.5rem">MEGAcmd <span class="pill pill-${pill[0]}">${megaEsc(pill[1])}</span></div>
+      <div class="service-name" style="margin-bottom:0.5rem">MEGAcmd <span class="pill pill-${pill[0]}" id="mega-pill">${megaEsc(pill[1])}</span></div>
       ${account}${controls}
       ${st.logged_in ? `<div id="mega-files" style="margin-top:1.25rem"></div>` : ''}
     </div></div>`;
 
+  if (!_megaTimer) _megaTimer = setInterval(megaRefreshState, 5000);
   if (st.logged_in && st.path && st.path.exists) {
     megaLoadFiles(_megaPath, !active);
   } else if (st.logged_in) {
     const f = document.getElementById('mega-files');
     if (f) f.innerHTML = '<div class="service-desc">Save the folder settings to create the sync folder, then manage its files here.</div>';
   }
+}
+
+function megaPill(st) {
+  const cfg = st.config, active = !!st.sync;
+  if (!st.logged_in) return ['stopped', 'not logged in'];
+  if (active) return ['running', 'syncing' + (st.sync.state ? ' – ' + st.sync.state : '')];
+  if (cfg.enabled) return ['stopped', 'on, but no sync detected'];
+  return ['stopped', 'sync disabled'];
+}
+
+// What MEGAcmd really said, shown when sync is switched on but no sync is listed (or mega-sync itself failed)
+function megaProblemHtml(st) {
+  if (!st.logged_in || !st.sync_error) return '';
+  return `<div class="service-desc" style="color:var(--warning,#d29922);margin-top:0.4rem">${megaEsc(st.sync_error)}
+    <details style="margin-top:.3rem"><summary style="cursor:pointer">What MEGAcmd lists (mega-sync)</summary>
+    <pre style="white-space:pre-wrap;font-size:.72rem;margin:.3rem 0 0">${megaEsc(st.sync_raw || '(nothing)')}</pre></details></div>`;
+}
+
+// Keep the state fresh while the MEGA tab is open: update the pill / switch in place (never re-render the
+// panel, so a half-typed login form or folder path is not wiped).
+let _megaTimer = null;
+async function megaRefreshState() {
+  const panel = document.getElementById('mega-panel');
+  const tab = document.getElementById('svc-tab-mega');
+  if (!panel || !tab || tab.hidden) { clearInterval(_megaTimer); _megaTimer = null; return; }
+  if (document.hidden) return;
+  let st;
+  try { st = await megaApi('/api/mega/status'); } catch (_) { return; }
+  const rendered = !!document.getElementById('mega-pill');
+  const wasLoggedIn = !!document.getElementById('mega-toggle');
+  if (!st.installed || !rendered || st.logged_in !== wasLoggedIn) { renderMegaPanel(); return; }
+  const pill = megaPill(st), el = document.getElementById('mega-pill');
+  el.className = 'pill pill-' + pill[0]; el.textContent = pill[1];
+  const on = st.config.enabled || !!st.sync, tg = document.getElementById('mega-toggle');
+  if (tg && document.activeElement !== tg) tg.checked = on;
+  const lb = document.getElementById('mega-toggle-label'); if (lb) lb.textContent = on ? 'Sync on' : 'Sync off';
+  const pr = document.getElementById('mega-problem'); if (pr) pr.innerHTML = megaProblemHtml(st);
 }
 
 async function megaLogin() {
@@ -130,6 +168,9 @@ async function megaSaveConfig() {
 }
 
 async function megaToggle(enabled) {
+  const tg = document.getElementById('mega-toggle'), lb = document.getElementById('mega-toggle-label');
+  if (tg) tg.disabled = true;
+  if (lb) lb.textContent = enabled ? 'Starting sync…' : 'Stopping sync…';
   try {
     await megaApi('/api/mega/enabled', {method: 'POST', headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({enabled})});

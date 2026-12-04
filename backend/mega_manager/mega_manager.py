@@ -189,17 +189,51 @@ def parse_sync_list(text: str) -> list[dict[str, Any]]:
     return syncs
 
 
+def sync_listing() -> tuple[bool, str]:
+    """(ok, raw text) of `mega-sync` - the raw text is kept so a failure can show what MEGAcmd really said."""
+    try:
+        rc, out = _mega("mega-sync", timeout=30)
+    except MegaError as exc:
+        return False, str(exc)
+    return rc == 0, out
+
+
 def list_syncs() -> list[dict[str, Any]]:
-    rc, out = _mega("mega-sync", timeout=30)
-    return parse_sync_list(out) if rc == 0 else []
+    ok, out = sync_listing()
+    return parse_sync_list(out) if ok else []
+
+
+def _same_path(a: str, b: str) -> bool:
+    """Equal after normalising slashes and resolving symlinks (MEGAcmd lists the real path)."""
+    na, nb = os.path.normpath(a), os.path.normpath(b)
+    if na == nb:
+        return True
+    try:
+        return os.path.realpath(a) == os.path.realpath(b)
+    except OSError:
+        return False
+
+
+def find_sync(local: str, text: str | None = None) -> dict[str, Any] | None:
+    """The sync for *local*, or None. Falls back to a plain text search when the listing
+    format of this MEGAcmd version is not understood, so a working sync is never reported as off."""
+    if text is None:
+        ok, text = sync_listing()
+        if not ok:
+            return None
+    for s in parse_sync_list(text):
+        if _same_path(s["local"], local):
+            return s
+    for cand in {os.path.normpath(local), os.path.realpath(local)}:
+        for line in text.splitlines():
+            if cand and cand in line and not line.strip().upper().startswith("ID"):
+                parts = line.split()
+                return {"id": parts[0] if parts else "", "local": cand, "remote": "", "details": [], "state": "(listing format not recognised)"}
+    return None
 
 
 def _find_sync(local: str) -> dict[str, Any] | None:
-    want = os.path.normpath(local)
-    for s in list_syncs():
-        if os.path.normpath(s["local"]) == want:
-            return s
-    return None
+    return find_sync(local)
 
 
 # --------------------------------------------------------------------------- #
@@ -225,12 +259,14 @@ def status() -> dict[str, Any]:
         out["logged_in"] = bool(email)
         out["email"] = email
         if email:
-            try:
-                out["syncs"] = list_syncs()
-                out["sync"] = next((s for s in out["syncs"]
-                                    if os.path.normpath(s["local"]) == os.path.normpath(cfg["sync_path"])), None)
-            except MegaError:
-                pass
+            ok, raw = sync_listing()
+            out["syncs"] = parse_sync_list(raw) if ok else []
+            out["sync"] = find_sync(cfg["sync_path"], raw) if ok else None
+            out["sync_raw"] = raw[-1500:]
+            if not ok:
+                out["sync_error"] = raw[-300:] or "mega-sync failed"
+            elif cfg["enabled"] and out["sync"] is None:
+                out["sync_error"] = "Sync is switched on, but MEGAcmd does not list a sync for this folder."
     out["sync_active"] = out["sync"] is not None
     return out
 
@@ -299,7 +335,20 @@ def _add_sync(local: str, remote: str) -> None:
         _mega("mega-mkdir", "-p", remote, timeout=30)
     rc, out = _mega("mega-sync", local, remote, timeout=60)
     if rc != 0 and "already" not in out.lower():
+        time.sleep(3)                       # right after login MEGAcmd can still be fetching the account: retry once
+        rc, out = _mega("mega-sync", local, remote, timeout=60)
+    if rc != 0 and "already" not in out.lower():
         raise MegaError(f"Could not start the sync: {out or 'unknown error'}", 500)
+    # make sure it really shows up (the add can return before the sync is registered)
+    last = out
+    for _ in range(12):
+        ok, listing = sync_listing()
+        if ok and find_sync(local, listing):
+            return
+        last = listing or last
+        time.sleep(1)
+    raise MegaError("MEGAcmd accepted the sync but it does not appear in its sync list. "
+                    f"What `mega-sync` says: {(last or '(nothing)').strip()[-400:]}", 500)
 
 
 def _remove_sync(local: str) -> None:

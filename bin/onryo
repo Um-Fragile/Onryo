@@ -255,6 +255,17 @@ def status():
             line(OK if mrun else BAD, f"sync ENABLED for {mcfg.get('sync_path', '?')}  (MEGAcmd server {mi.get('ActiveState')})")
             if not mrun:
                 problems.append("MEGA sync is enabled but onryo-megacmd.service is not running")
+            elif os.geteuid() == 0 and shutil.which("runuser"):
+                # ask MEGAcmd itself - as the onryo user, never as root (that would start a second MEGAcmd server)
+                _, ml, _ = run("runuser", "-u", "onryo", "--", "env", "HOME=/opt/onryo", "mega-sync", timeout=25)
+                sp = mcfg.get("sync_path", "")
+                seen = bool(sp) and any(os.path.normpath(sp) in l or os.path.realpath(sp) in l for l in ml.splitlines())
+                line(OK if seen else BAD, "MEGAcmd lists a sync for this folder" if seen
+                     else "MEGAcmd does NOT list a sync for this folder - the switch is on but nothing is syncing")
+                if not seen:
+                    problems.append("MEGA sync is switched on but MEGAcmd lists no sync for the folder (see: sudo onryo -diag)")
+                for l in ml.splitlines()[:6]:
+                    print("        " + l[:150])
         else:
             line(WARN, f"sync disabled (server {'running' if mrun else 'stopped'}) - enable it on the Services page")
         print()
@@ -729,6 +740,22 @@ def diag():
         out.append("--- last DHCP lines from dnsmasq (DHCPDISCOVER without DHCPOFFER = the offer is not leaving; "
                    "no DISCOVER at all = the request never reaches dnsmasq)")
         out.extend(dh or ["(none - dnsmasq has logged no DHCP traffic since boot)"])
+
+    if shutil.which("mega-sync"):
+        _sec(out, "MEGA sync")
+        try:
+            out.append("--- /etc/onryo/mega.json\n" + (ETC / "mega.json").read_text())
+        except Exception as exc:
+            out.append(f"/etc/onryo/mega.json: {exc}")
+        if os.geteuid() == 0 and shutil.which("runuser"):
+            for tool in ("mega-whoami", "mega-sync"):          # as the onryo user: MEGAcmd must not run as root
+                _cmd(out, "runuser", "-u", "onryo", "--", "env", "HOME=/opt/onryo", tool, timeout=30)
+        else:
+            out.append("(run with sudo to query MEGAcmd)")
+        _cmd(out, "systemctl", "is-active", "onryo-megacmd.service")
+        _, mj, _ = run("journalctl", "-u", "onryo-megacmd", "-b", "--no-pager", "-o", "cat", timeout=20)
+        out.append("--- last onryo-megacmd log lines")
+        out.extend(mj.splitlines()[-15:] or ["(none)"])
 
     _sec(out, "internet sharing (NAT) for AP clients")
     _cmd(out, "ip", "-4", "route", "show")
