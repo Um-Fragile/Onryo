@@ -98,7 +98,7 @@ body {
 /* Cards & grid */
 .widget-grid {
   display: grid;
-  grid-template-columns: repeat(auto-fill, minmax(260px, 1fr));
+  grid-template-columns: repeat(12, minmax(0, 1fr));
   gap: 1rem;
   margin-bottom: 2rem;
 }
@@ -334,3 +334,42 @@ textarea.form-input { min-height: 200px; font-family: monospace; resize: vertica
 }
 .subtab:hover { color: var(--text); }
 .subtab.active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+
+/* ---- Dashboard cards: size (--w columns of 12, --h rows of 60px) and content scale (--cs) ---- */
+.dash-card {
+  grid-column: span var(--w, 4);
+  min-height: calc(var(--h, 0) * 60px);
+  position: relative;
+  overflow: hidden;
+}
+.dash-card .card-title  { font-size: calc(0.8rem * var(--cs, 1)); }
+.dash-card .card-value  { font-size: calc(1.8rem * var(--cs, 1)); overflow-wrap: anywhere; }
+.dash-card .card-detail { font-size: calc(0.75rem * var(--cs, 1)); color: var(--text-muted); margin-top: 0.35rem; line-height: 1.5; }
+@media (max-width: 1100px) { .dash-card { grid-column: span max(var(--w, 4), 6); } }
+@media (max-width: 700px)  { .dash-card { grid-column: 1 / -1; } }
+
+/* ---- Dashboard edit mode ---- */
+.dash-fab-bar {
+  position: fixed; right: 1.5rem; bottom: 1.5rem; z-index: 900;
+  display: flex; gap: .5rem; align-items: center; flex-wrap: wrap; justify-content: flex-end; max-width: 90vw;
+}
+.dash-fab {
+  border-radius: 999px; padding: .65rem 1.1rem; cursor: pointer; font: inherit; font-weight: 600;
+  background: var(--accent); color: #fff; border: 0; box-shadow: 0 4px 14px rgba(0,0,0,.35);
+}
+.dash-fab.secondary { background: var(--card-bg); color: var(--text); border: 1px solid var(--border); }
+.dash-hint { background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: .4rem .7rem; font-size: .8rem; color: var(--text-muted); box-shadow: 0 4px 14px rgba(0,0,0,.25); }
+.dash-editing .dash-card { outline: 2px dashed var(--accent); outline-offset: -2px; cursor: grab; touch-action: none; user-select: none; }
+.dash-card.is-hidden { opacity: .4; }
+.dash-card.dragging { opacity: .25; }
+.dash-tools { position: absolute; top: .35rem; right: .35rem; display: flex; gap: .2rem; z-index: 2; }
+.dash-tools button {
+  background: var(--card-bg); color: var(--text); border: 1px solid var(--border); border-radius: 6px;
+  font: inherit; font-size: .72rem; padding: .1rem .4rem; cursor: pointer;
+}
+.dash-tools button:hover { border-color: var(--accent); }
+.dash-resize {
+  position: absolute; right: 0; bottom: 0; width: 22px; height: 22px; cursor: nwse-resize; z-index: 2;
+  background: linear-gradient(135deg, transparent 50%, var(--accent) 50%); border-bottom-right-radius: 9px; touch-action: none;
+}
+.dash-ghost { position: fixed; pointer-events: none; opacity: .85; z-index: 1000; box-shadow: 0 10px 30px rgba(0,0,0,.5); }

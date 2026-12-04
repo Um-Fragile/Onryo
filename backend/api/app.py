@@ -650,6 +650,66 @@ class WidgetUpdateRequest(BaseModel):
     position: int | None = None
 
 
+_DEFAULT_WIDGET_ORDER = ["battery", "system_resources", "docker_status", "network_status",
+                         "service_health", "temperature", "disk_space"]
+
+
+class LayoutItem(BaseModel):
+    widget_key: str
+    position: int
+    enabled: bool | None = None     # shown / hidden
+    w: int | None = None            # width in columns of a 12-column grid (2-12)
+    h: int | None = None            # minimum height in 60px rows (0 = fit the content)
+    scale: float | None = None      # size of the card's contents (0.6-2.0)
+
+
+@app.put("/api/dashboard/layout")
+def dashboard_layout(items: list[LayoutItem], _token: str = Depends(require_auth)):
+    """Save the whole dashboard layout (order, visibility, size, content scale) in one transaction."""
+    if len(items) > 64:
+        raise HTTPException(400, "Too many widgets")
+    for it in items:
+        if it.w is not None and not 2 <= it.w <= 12:
+            raise HTTPException(400, f"{it.widget_key}: width must be 2-12 columns")
+        if it.h is not None and not 0 <= it.h <= 12:
+            raise HTTPException(400, f"{it.widget_key}: height must be 0-12 rows")
+        if it.scale is not None and not 0.6 <= it.scale <= 2.0:
+            raise HTTPException(400, f"{it.widget_key}: content scale must be 0.6-2.0")
+        if it.position < 0 or it.position > 1000:
+            raise HTTPException(400, f"{it.widget_key}: bad position")
+    with get_db() as db:
+        known = {r["widget_key"]: r["config"] for r in db.execute("SELECT widget_key, config FROM dashboard_widgets")}
+        for it in items:
+            if it.widget_key not in known:
+                raise HTTPException(404, f"Unknown widget {it.widget_key}")
+            try:
+                cfg = json.loads(known[it.widget_key] or "{}")
+            except ValueError:
+                cfg = {}
+            for k in ("w", "h"):
+                v = getattr(it, k)
+                if v is not None:
+                    cfg[k] = v
+            if it.scale is not None:
+                cfg["scale"] = round(it.scale, 2)
+            db.execute(
+                "UPDATE dashboard_widgets SET position=?, config=?, enabled=COALESCE(?, enabled) WHERE widget_key=?",
+                (it.position, json.dumps(cfg), None if it.enabled is None else int(it.enabled), it.widget_key),
+            )
+    return {"ok": True}
+
+
+@app.post("/api/dashboard/layout/reset")
+def dashboard_layout_reset(_token: str = Depends(require_auth)):
+    """Back to the default order and sizes. Which cards are shown is left as it is."""
+    with get_db() as db:
+        for i, key in enumerate(_DEFAULT_WIDGET_ORDER):
+            db.execute("UPDATE dashboard_widgets SET position=?, config='{}' WHERE widget_key=?", (i, key))
+        db.execute("UPDATE dashboard_widgets SET config='{}' WHERE widget_key NOT IN (%s)"
+                   % ",".join("?" * len(_DEFAULT_WIDGET_ORDER)), _DEFAULT_WIDGET_ORDER)
+    return {"ok": True}
+
+
 @app.patch("/api/dashboard/widgets/{widget_key}")
 def update_widget(widget_key: str, body: WidgetUpdateRequest):
     with get_db() as db:
