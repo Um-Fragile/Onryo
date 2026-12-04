@@ -7,10 +7,14 @@ async function renderServices() {
   container.innerHTML = `
     <div class="page-header">
       <h1 class="page-title">Services</h1>
-      <button class="btn btn-primary" onclick="triggerScan()">⟳ Rescan</button>
+      <button class="btn btn-primary" id="svc-rescan" onclick="triggerScan()">⟳ Rescan</button>
     </div>
-    <div id="mega-panel"></div>
-    <div id="service-list">Loading...</div>
+    <div class="subtabs">
+      <button class="subtab" id="svctab-services" onclick="showSvcTab('services')">Services</button>
+      <button class="subtab" id="svctab-mega"     onclick="showSvcTab('mega')">MEGA</button>
+    </div>
+    <div id="svc-tab-services"><div id="service-list">Loading...</div></div>
+    <div id="svc-tab-mega" hidden><div id="mega-panel"></div></div>
     <!-- Settings modal -->
     <div id="settings-modal" style="display:none; position:fixed; inset:0; background:rgba(0,0,0,0.7); z-index:100; align-items:center; justify-content:center;" onclick="closeSettings()">
       <div style="background:var(--card-bg);border:1px solid var(--border);border-radius:10px;padding:2rem;width:600px;max-width:95vw;max-height:80vh;overflow:auto;" onclick="event.stopPropagation()">
@@ -33,8 +37,19 @@ async function renderServices() {
       </div>
     </div>`;
 
-  if (typeof renderMegaPanel === 'function') renderMegaPanel();
+  showSvcTab(window._svcTab === 'mega' ? 'mega' : 'services');
   await refreshServiceList();
+}
+
+// Services page tabs. The MEGA panel is only loaded when its tab is opened.
+function showSvcTab(name) {
+  window._svcTab = name;
+  for (const t of ['services', 'mega']) {
+    document.getElementById(`svc-tab-${t}`)?.toggleAttribute('hidden', t !== name);
+    document.getElementById(`svctab-${t}`)?.classList.toggle('active', t === name);
+  }
+  const rb = document.getElementById('svc-rescan'); if (rb) rb.style.display = name === 'services' ? '' : 'none';
+  if (name === 'mega' && typeof renderMegaPanel === 'function') renderMegaPanel();
 }
 
 let _svcPoll = null;
