@@ -160,6 +160,7 @@ const Router = (() => {
     pentest:   { el: "page-pentest",   module: () => typeof renderPentestPage === "function" && renderPentestPage()  },
     docker:    { el: "page-docker",    module: () => typeof renderDocker    === "function"  && renderDocker()     },
     system:    { el: "page-system",    module: () => typeof renderSystem    === "function"  && renderSystem()     },
+    help:      { el: "page-help",      module: () => typeof renderHelpPage  === "function"  && renderHelpPage()   },
   };
 
   let _current = null;

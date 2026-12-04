@@ -35,6 +35,8 @@ stored in /etc/onryo/credentials (readable only by root and the onryo user).
 
 ## Command reference
 
+The same commands, grouped by problem ("devices get no IP", "adapter not recognised", ...) with copy buttons and a search box, are in the web GUI under **Help** at the bottom of the left sidebar.
+
 ### The `onryo` command (controls Onryo itself)
 
     sudo onryo -status          show services, web GUI, network, uplink, AP, pentest and MEGA state
