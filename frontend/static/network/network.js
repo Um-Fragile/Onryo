@@ -165,17 +165,21 @@ async function setFriendlyName(mac, name) {
 }
 
 async function loadBridgeMembers() {
-  const data = await fetch('/api/network/bridge').then(r => r.json());
   const el = document.getElementById('bridge-members');
-  if (!data.members.length) {
-    el.innerHTML = '<p style="color:var(--text-muted)">No interfaces in bridge.</p>';
+  let data;
+  try { data = await fetch('/api/network/bridge').then(r => r.json()); }
+  catch (e) { el.innerHTML = `<p style="color:var(--danger)">Could not read the bridge: ${e.message}</p>`; return; }
+  const note = `<p style="color:var(--text-muted);font-size:.85rem;margin:.25rem 0">A bridge joins adapters into one network (layer 2). Only <strong>ethernet</strong> adapters and a Wi-Fi adapter <strong>that is running as the access point</strong> can be bridged; a Wi-Fi client/uplink adapter cannot (a Linux limitation). The adapter carrying the server's internet connection is refused. Members are remembered and re-added at boot.</p>`;
+  if (!data.details || !data.details.length) {
+    const saved = (data.saved || []).length ? ` ${data.saved.length} saved member(s) will be re-added at boot.` : '';
+    el.innerHTML = `<p style="color:var(--text-muted)">${data.exists ? 'br0 exists but has no members.' : 'br0 does not exist yet - it is created when you add the first adapter.'}${saved}</p>${note}`;
     return;
   }
-  el.innerHTML = data.members.map(m => `
+  el.innerHTML = data.details.map(m => `
     <span style="display:inline-flex;align-items:center;gap:0.5rem;background:var(--card-bg);border:1px solid var(--border);border-radius:6px;padding:0.3rem 0.75rem;margin:0.25rem;">
-      ${m}
-      <button class="btn btn-ghost" style="padding:0.15rem 0.5rem;font-size:0.75rem;" onclick="bridgeRemove('${m}')">✕</button>
-    </span>`).join('');
+      <strong>${m.name}</strong> <small style="color:var(--text-muted)">${m.kind} &middot; ${m.state}</small>
+      <button class="btn btn-ghost" style="padding:0.15rem 0.5rem;font-size:0.75rem;" onclick="bridgeRemove('${m.name}')">✕</button>
+    </span>`).join('') + note;
 }
 
 async function loadWifiNetworks() {
@@ -215,16 +219,23 @@ async function bridgeAdd(iface) {
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({iface}),
   });
-  if (!res.ok) { alert('Failed: ' + await res.text()); }
-  else loadBridgeMembers();
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    alert('Could not add ' + iface + ' to br0:\n\n' + (d.detail || res.statusText));
+  }
+  loadBridgeMembers();
 }
 
 async function bridgeRemove(iface) {
-  await fetch('/api/network/bridge/remove', {
+  const res = await fetch('/api/network/bridge/remove', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({iface}),
   });
+  if (!res.ok) {
+    const d = await res.json().catch(() => ({}));
+    alert('Could not remove ' + iface + ':\n\n' + (d.detail || res.statusText));
+  }
   loadBridgeMembers();
 }
 
@@ -257,56 +268,50 @@ async function removeWifi(ssid) {
    ============================================================ */
 
 async function renderNetwork() {
-  // Build the base page (adapters, bridge, Wi-Fi networks), then append the
-  // Access Point section. Two sections used to be two same-named top-level
-  // functions, which meant the second silently clobbered the first and the
-  // adapter table/bridge/Wi-Fi sections never actually rendered -- merged
-  // into one call chain here.
+  // renderNetworkBase builds the Adapters / Bridge / Wi-Fi sections. They go into the "Adapters & Wi-Fi"
+  // tab; the Access Point (on/off + radio settings + clients) gets its own tab; IP/DHCP/DNS/firewall
+  // are on the "AP Network" tab.
   await renderNetworkBase();
   const container = document.getElementById('page-network');
   if (!container) return;
-  // Append AP section if not already present
-  if (!document.getElementById('ap-section')) {
-    container.insertAdjacentHTML('beforeend', `
-      <h2 class="section-heading" style="margin-top:2rem">Access Point</h2>
+  const header = container.querySelector('.page-header');
+  const adapters = document.createElement('div');
+  adapters.id = 'net-adapters-tab';
+  [...container.children].filter(c => c !== header).forEach(c => adapters.appendChild(c));
+  container.appendChild(adapters);
+  header.insertAdjacentHTML('afterend', `
+    <div class="subtabs">
+      <button class="subtab" id="subtab-adapters" onclick="showNetTab('adapters')">Adapters &amp; Wi-Fi</button>
+      <button class="subtab" id="subtab-ap"       onclick="showNetTab('ap')">Access Point</button>
+      <button class="subtab" id="subtab-apnet"    onclick="showNetTab('apnet')">AP Network (IP, DHCP, DNS, firewall)</button>
+    </div>`);
+  container.insertAdjacentHTML('beforeend', `
+    <div id="net-ap-tab" hidden>
       <div id="ap-section">
-        <div id="ap-config-body">Loading…</div>
-        <div style="margin-top:1rem;display:flex;gap:.5rem">
+        <div style="display:flex;gap:.5rem;flex-wrap:wrap;align-items:center;margin-bottom:1rem">
           <button class="btn btn-success" onclick="startAP()">Start AP</button>
           <button class="btn btn-danger"  onclick="stopAP()">Stop AP</button>
           <button class="btn btn-ghost"   onclick="regenAPPassword()">&#128260; Regen Password</button>
+          <span style="color:var(--text-muted);font-size:.85rem">IP address, DHCP, DNS, internet sharing and isolation are on the
+            <a href="#" onclick="showNetTab('apnet');return false">AP Network</a> tab.</span>
         </div>
+        <div id="ap-config-body">Loading…</div>
         <h3 style="margin-top:1.5rem">Connected Clients</h3>
         <div id="ap-clients">Loading…</div>
         <button class="btn btn-ghost" style="margin-top:.5rem" onclick="loadAPClients()">Refresh Clients</button>
       </div>
-    `);
-  }
+    </div>
+    <div id="net-apnet-tab" hidden>Loading…</div>`);
   await Promise.all([loadAPConfig(), loadAPClients()]);
-
-  // ---- sub-tabs: everything built above goes into the "main" tab; AP Network is its own tab ----
-  if (!document.getElementById('net-main-tab')) {
-    const header = container.querySelector('.page-header');
-    const main = document.createElement('div');
-    main.id = 'net-main-tab';
-    [...container.children].filter(c => c !== header).forEach(c => main.appendChild(c));
-    container.appendChild(main);
-    header.insertAdjacentHTML('afterend', `
-      <div class="subtabs">
-        <button class="subtab" id="subtab-main"  onclick="showNetTab('main')">Adapters &amp; Access Point</button>
-        <button class="subtab" id="subtab-apnet" onclick="showNetTab('apnet')">AP Network (IP, DHCP, DNS)</button>
-      </div>`);
-    container.insertAdjacentHTML('beforeend', '<div id="net-apnet-tab" hidden>Loading…</div>');
-  }
-  showNetTab(window._netTab || 'main');
+  showNetTab(['adapters', 'ap', 'apnet'].includes(window._netTab) ? window._netTab : 'adapters');
 }
 
 function showNetTab(name) {
   window._netTab = name;
-  document.getElementById('net-main-tab')?.toggleAttribute('hidden', name !== 'main');
-  document.getElementById('net-apnet-tab')?.toggleAttribute('hidden', name !== 'apnet');
-  document.getElementById('subtab-main')?.classList.toggle('active', name === 'main');
-  document.getElementById('subtab-apnet')?.classList.toggle('active', name === 'apnet');
+  for (const t of ['adapters', 'ap', 'apnet']) {
+    document.getElementById(`net-${t}-tab`)?.toggleAttribute('hidden', t !== name);
+    document.getElementById(`subtab-${t}`)?.classList.toggle('active', t === name);
+  }
   if (name === 'apnet') loadAPNetwork();
 }
 
@@ -340,7 +345,7 @@ function renderAPNetwork(c) {
   const field = (label, inner, help) => `<div class="form-group"><label class="form-label">${label}</label>${inner}${help ? `<small style="color:var(--text-muted);display:block;margin-top:.25rem">${help}</small>` : ''}</div>`;
   el.innerHTML = `
     <p style="color:var(--text-muted);max-width:60rem">Network settings for the devices that join the Access Point. The AP on/off switch and the radio settings stay on the
-      <a href="#" onclick="showNetTab('main');return false">Adapters &amp; Access Point</a> tab.</p>
+      <a href="#" onclick="showNetTab('ap');return false">Access Point</a> tab.</p>
 
     <h3 style="margin-top:1rem">Address</h3>
     <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:1rem">
@@ -372,6 +377,18 @@ function renderAPNetwork(c) {
               'Use "This AP" with client isolation or with private/loopback upstream servers.')}
       ${field('Local domain (optional)', `<input id="apn-domain" class="form-input" value="${apnetEsc(c.dns_domain)}" placeholder="e.g. lab.local" />`,
               'Clients\' hostnames resolve as name.domain.')}
+    </div>
+
+    <h3 style="margin-top:1rem">Internet sharing &amp; isolation</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:1rem">
+      ${field('Share internet with AP clients', `<label class="toggle-switch"><input type="checkbox" id="apn-share" ${c.share_internet !== false ? 'checked' : ''} /><span class="toggle-slider"></span></label>`,
+              'AP clients get internet through whichever link the server uses to reach it (uplink adapter or ethernet), using NAT. It follows the uplink automatically. Off = AP clients get no internet.')}
+      ${field('Isolate AP clients', `<label class="toggle-switch"><input type="checkbox" id="apn-isolate" ${c.isolate_ap_clients !== false ? 'checked' : ''} onchange="document.getElementById('apn-gui-row').style.display=this.checked?'':'none'" /><span class="toggle-slider"></span></label>`,
+              'AP clients can see each other and reach the public internet, nothing else: not this server (only DHCP and DNS are answered), not its LAN / ethernet devices, not Docker, and the server\'s own broadcast traffic is not sent to the AP.')}
+      <div id="apn-gui-row" style="${c.isolate_ap_clients !== false ? '' : 'display:none'}">
+      ${field('Allow the web GUI from the AP', `<label class="toggle-switch"><input type="checkbox" id="apn-gui" ${c.ap_allow_gui ? 'checked' : ''} /><span class="toggle-slider"></span></label>`,
+              'While isolating, still let AP clients open this web GUI (port 8080, login required). Off = reachable only from your wired/uplink network. SSH is never allowed from the AP while isolating.')}
+      </div>
     </div>
 
     <h3 style="margin-top:1rem">Fixed addresses (DHCP reservations)</h3>
@@ -443,6 +460,9 @@ async function saveAPNetwork(apply) {
     dns_mode: v('apn-dnsmode'),
     dns_domain: v('apn-domain') || '',
     dhcp_reservations: reservations,
+    share_internet: document.getElementById('apn-share').checked,
+    isolate_ap_clients: document.getElementById('apn-isolate').checked,
+    ap_allow_gui: document.getElementById('apn-gui').checked,
     apply: !!apply,
   };
   if (apply && !confirm('Apply now? A running AP restarts and its clients reconnect.')) return;
@@ -533,32 +553,11 @@ async function loadAPConfig() {
         </div>` : ''}
 
         <div class="form-group">
-          <label class="form-label">Share internet with AP clients</label>
-          <label class="toggle-switch"><input type="checkbox" id="ap-share" ${cfg.share_internet!==false?'checked':''} /><span class="toggle-slider"></span></label>
-          <small style="color:var(--text-muted);display:block;margin-top:0.25rem">Phones/laptops that join this AP get internet through whichever link the server uses to reach the internet (the uplink adapter, or ethernet). Done with NAT; follows the uplink automatically and needs no per-adapter setup. Off = AP clients can only reach this server.</small>
-        </div>
-
-        <div class="form-group">
-          <label class="form-label">Isolate AP clients</label>
-          <label class="toggle-switch"><input type="checkbox" id="ap-isolate" ${cfg.isolate_ap_clients!==false?'checked':''} onchange="document.getElementById('ap-gui-row').style.display=this.checked?'':'none'" /><span class="toggle-slider"></span></label>
-          <small style="color:var(--text-muted);display:block;margin-top:0.25rem">AP clients can see each other and reach the public internet, nothing else: not this server (only DHCP and DNS are answered), not its ethernet/Wi-Fi LAN devices, not Docker, and the server's own broadcast traffic is not sent to the AP. Off = clients can reach whatever the server can.</small>
-        </div>
-
-        <div class="form-group" id="ap-gui-row" style="${cfg.isolate_ap_clients!==false?'':'display:none'}">
-          <label class="form-label">Allow web GUI from the AP</label>
-          <label class="toggle-switch"><input type="checkbox" id="ap-allow-gui" ${cfg.ap_allow_gui?'checked':''} /><span class="toggle-slider"></span></label>
-          <small style="color:var(--text-muted);display:block;margin-top:0.25rem">While isolating, still let AP clients open this web GUI (port 8080, login required). Off (default) = the GUI is only reachable from your wired/uplink network. SSH is never allowed from the AP while isolating.</small>
-        </div>
-
-        <div class="form-group">
           <label class="form-label">AP fallback</label>
           <label class="toggle-switch"><input type="checkbox" id="ap-fallback" ${cfg.ap_fallback!==false?'checked':''} /><span class="toggle-slider"></span></label>
           <small style="color:var(--text-muted);display:block;margin-top:0.25rem">If the AP fails with the settings above, retry once with 2.4 GHz channel 6 / HT20 so you still get an AP.</small>
         </div>
 
-        <div class="form-group" style="grid-column:1/-1">
-          <small style="color:var(--text-muted)">AP IP address, netmask, DHCP pool and DNS are on the <a href="#" onclick="showNetTab('apnet');return false">AP Network</a> tab.</small>
-        </div>
 
       </div>
 
@@ -694,9 +693,6 @@ async function saveAPConfig() {
     width:                getInt('ap-width') || 20,
     ieee80211ac:          getBool('ap-ieee80211ac'),
     ap_fallback:          getBool('ap-fallback'),
-    share_internet:       getBool('ap-share'),
-    isolate_ap_clients:   getBool('ap-isolate'),
-    ap_allow_gui:         getBool('ap-allow-gui'),
     channel:              getInt('ap-channel') || 6,
     channel_hop:          getBool('ap-hop-enabled'),
     channel_hop_interval: getInt('ap-hop-interval') || 30,

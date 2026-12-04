@@ -180,19 +180,48 @@ case "$ACTION" in
 
   # --- networking (bridge) -----------------------------------------------
   bridge-add)
+    # bridge-add <bridge> <iface>
     BRIDGE="$1"
     IFACE="$2"
+    [[ "$BRIDGE" =~ ^[a-zA-Z0-9_]{1,15}$ && "$IFACE" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || { log "DENIED: bad bridge/interface name"; exit 1; }
+    [[ "$IFACE" != "$BRIDGE" ]] || { log "ERROR: cannot add a bridge to itself"; exit 1; }
+    [[ -d "/sys/class/net/$IFACE" ]] || { log "ERROR: interface $IFACE does not exist (is the adapter plugged in / its driver loaded?)"; exit 1; }
     log "bridge-add $IFACE -> $BRIDGE"
+    # Never cut the server off: the interface carrying the default route is its internet/management link.
+    if ip -4 route show default dev "$IFACE" 2>/dev/null | grep -q .; then
+      log "ERROR: $IFACE carries the server's default route (its internet/management link); bridging it would cut the server off"
+      exit 1
+    fi
+    # Linux can only bridge a Wi-Fi interface that is running as an ACCESS POINT. A client/station-mode
+    # adapter (managed) is refused by the kernel with the unhelpful "Operation not supported".
+    if [[ -d "/sys/class/net/$IFACE/wireless" || -d "/sys/class/net/$IFACE/phy80211" ]]; then
+      WTYPE=$(iw dev "$IFACE" info 2>/dev/null | awk '/^[[:space:]]*type /{print $2; exit}')
+      if [[ "$WTYPE" != AP && "$WTYPE" != AP/VLAN ]]; then
+        log "ERROR: $IFACE is a Wi-Fi adapter in '${WTYPE:-managed}' (client) mode. Linux can only bridge a Wi-Fi interface that is running as an access point - start the AP on it first, or bridge an ethernet adapter instead."
+        exit 1
+      fi
+    fi
+    nmcli device set "$IFACE" managed no 2>/dev/null || true      # NetworkManager must not fight over a bridge port
     ip link add name "$BRIDGE" type bridge 2>/dev/null || true
     ip link set "$BRIDGE" up
-    ip link set "$IFACE" master "$BRIDGE"
+    ip addr flush dev "$IFACE" 2>/dev/null || true                 # a bridge port must not hold an address of its own
+    ip link set "$IFACE" up 2>/dev/null || true
+    if ! ERR=$(ip link set "$IFACE" master "$BRIDGE" 2>&1); then
+      log "ERROR: the kernel refused to add $IFACE to $BRIDGE: $ERR"
+      exit 1
+    fi
     ;;
 
   bridge-remove)
     BRIDGE="$1"
     IFACE="$2"
+    [[ "$BRIDGE" =~ ^[a-zA-Z0-9_]{1,15}$ && "$IFACE" =~ ^[a-zA-Z0-9_.-]{1,15}$ ]] || { log "DENIED: bad bridge/interface name"; exit 1; }
     log "bridge-remove $IFACE from $BRIDGE"
     ip link set "$IFACE" nomaster
+    # hand wired adapters back to NetworkManager so they get an address again
+    if [[ ! -d "/sys/class/net/$IFACE/wireless" && ! -d "/sys/class/net/$IFACE/phy80211" ]]; then
+      nmcli device set "$IFACE" managed yes 2>/dev/null || true
+    fi
     ;;
 
   wifi-reload)

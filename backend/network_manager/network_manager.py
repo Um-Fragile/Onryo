@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -408,32 +409,123 @@ def set_role(mac: str, role: str) -> None:
 # Bridge builder
 # ---------------------------------------------------------------------------
 
+BRIDGES_FILE = os.environ.get("ONRYO_NET_BRIDGES", "/etc/onryo/bridges.json")
+_BR_NAME = re.compile(r"^[A-Za-z0-9_]{1,15}$")
+_IF_NAME = re.compile(r"^[A-Za-z0-9_.-]{1,15}$")
+
+
+def _iface_mac(iface: str) -> str | None:
+    try:
+        return Path(f"/sys/class/net/{iface}/address").read_text().strip().lower()
+    except OSError:
+        return None
+
+
+def _mac_iface(mac: str) -> str | None:
+    for p in Path("/sys/class/net").iterdir():
+        try:
+            if (p / "address").read_text().strip().lower() == mac.lower():
+                return p.name
+        except OSError:
+            pass
+    return None
+
+
+def _load_bridges() -> dict[str, list[str]]:
+    try:
+        d = json.loads(Path(BRIDGES_FILE).read_text())
+        return {k: [m.lower() for m in v] for k, v in d.items() if isinstance(v, list)}
+    except Exception:
+        return {}
+
+
+def _save_bridges(d: dict[str, list[str]]) -> None:
+    Path(BRIDGES_FILE).parent.mkdir(parents=True, exist_ok=True)
+    Path(BRIDGES_FILE).write_text(json.dumps(d, indent=2))
+
+
 def bridge_add(iface: str, bridge: str = "br0") -> None:
-    """Add an interface to a Linux bridge (via privileged helper)."""
+    """Add an interface to a Linux bridge (via privileged helper) and remember it (by MAC, since
+    interface names are not stable) so the bridge is rebuilt at boot."""
+    if not _BR_NAME.match(bridge) or not _IF_NAME.match(iface):
+        raise ValueError("Invalid bridge or interface name")
     _require_not_uplink(iface)
     _call_helper("bridge-add", bridge, iface)
+    mac = _iface_mac(iface)
+    if mac:
+        d = _load_bridges()
+        if mac not in d.setdefault(bridge, []):
+            d[bridge].append(mac)
+        try:
+            _save_bridges(d)
+        except OSError as exc:
+            logger.warning("Could not persist bridge membership: %s", exc)
     logger.info("Added %s to bridge %s", iface, bridge)
 
 
 def bridge_remove(iface: str, bridge: str = "br0") -> None:
+    if not _BR_NAME.match(bridge) or not _IF_NAME.match(iface):
+        raise ValueError("Invalid bridge or interface name")
     _call_helper("bridge-remove", bridge, iface)
+    mac = _iface_mac(iface)
+    d = _load_bridges()
+    if mac and mac in d.get(bridge, []):
+        d[bridge].remove(mac)
+        try:
+            _save_bridges(d)
+        except OSError as exc:
+            logger.warning("Could not persist bridge membership: %s", exc)
     logger.info("Removed %s from bridge %s", iface, bridge)
 
 
+def restore_bridges() -> list[tuple[str, bool, str]]:
+    """Re-create the saved bridges (called by onryo-netmgr at boot, after the AP is up so an
+    AP-mode Wi-Fi port can be enslaved). Returns [(iface-or-mac, ok, message)]."""
+    out = []
+    for bridge, macs in _load_bridges().items():
+        for mac in macs:
+            iface = _mac_iface(mac)
+            if not iface:
+                out.append((mac, False, f"adapter {mac} is not present"))
+                continue
+            try:
+                _call_helper("bridge-add", bridge, iface)
+                out.append((iface, True, f"{iface} -> {bridge}"))
+            except Exception as exc:
+                out.append((iface, False, str(exc)))
+    return out
+
+
+_LINK_RE = re.compile(r"^\d+:\s+([^:\s@]+)(?:@\S+)?:")
+
+
 def list_bridge_members(bridge: str = "br0") -> list[str]:
+    return [m["name"] for m in bridge_status(bridge)["members"]]
+
+
+def bridge_status(bridge: str = "br0") -> dict:
+    """{'bridge', 'exists', 'members': [{name, mac, kind, state}], 'saved': [mac, ...]}.
+    Plain NICs (eth0, wlan1) show up in `ip link show master br0` WITHOUT an '@', so the old
+    '@'-based parser never listed them -- members appeared to be missing right after adding."""
+    status = {"bridge": bridge, "exists": Path(f"/sys/class/net/{bridge}").is_dir(), "members": [],
+              "saved": _load_bridges().get(bridge, [])}
+    if not status["exists"]:
+        return status
     try:
-        result = subprocess.run(
-            ["ip", "link", "show", "master", bridge],
-            capture_output=True, text=True, timeout=5
-        )
-        members = []
-        for line in result.stdout.splitlines():
-            if "@" in line:
-                members.append(line.split(":")[1].strip().split("@")[0])
-        return members
+        r = subprocess.run(["ip", "-o", "link", "show", "master", bridge], capture_output=True, text=True, timeout=5)
     except Exception as exc:
         logger.error("Could not list bridge members: %s", exc)
-        return []
+        return status
+    for line in r.stdout.splitlines():
+        m = _LINK_RE.match(line)
+        if not m:
+            continue
+        name = m.group(1)
+        st = re.search(r"\bstate (\w+)", line)
+        wireless = Path(f"/sys/class/net/{name}/wireless").exists() or Path(f"/sys/class/net/{name}/phy80211").exists()
+        status["members"].append({"name": name, "mac": _iface_mac(name), "kind": "Wi-Fi" if wireless else "Ethernet",
+                                  "state": st.group(1) if st else "?"})
+    return status
 
 
 # ---------------------------------------------------------------------------

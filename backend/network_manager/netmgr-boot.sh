@@ -278,6 +278,14 @@ for role_name, iface in wireless_candidates:
             print(f"[netmgr] ({role_name}) Could not connect {iface} to any saved network")
             FAILED.append(f"{role_name} wifi")
 
+# Re-create bridges saved from the web GUI (by MAC) now that the AP is up.
+try:
+    from network_manager.network_manager import restore_bridges
+    for who, ok, msg in restore_bridges():
+        print(f"[netmgr] bridge: {'restored ' + msg if ok else 'WARN could not restore ' + str(who) + ': ' + msg}")
+except Exception as exc:
+    print(f"[netmgr] WARN: bridge restore skipped: {exc}")
+
 # Leave pentest adapter unmanaged (NM hands-off)
 if pentest_iface:
     run("nmcli", "device", "set", pentest_iface, "managed", "no")

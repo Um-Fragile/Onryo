@@ -231,6 +231,10 @@ DEFAULT_NET: dict[str, Any] = {
     "dns_mode":           "relay",     # relay: clients ask the AP, dnsmasq forwards | direct: clients are told the servers
     "dns_domain":         "",
     "dhcp_reservations":  [],          # [{"mac": "aa:bb:..", "ip": "192.168.42.50", "hostname": "printer"}]
+    # internet sharing + client isolation (firewall around the AP) live on the AP Network tab too
+    "share_internet":     True,
+    "isolate_ap_clients": True,
+    "ap_allow_gui":       False,
 }
 NET_KEYS = tuple(DEFAULT_NET)
 
@@ -355,6 +359,8 @@ def validate_net_settings(raw: dict, other_nets=()) -> tuple[dict, list[str]]:
         macs.add(mac); ips.add(str(addr))
         out.append({"mac": mac, "ip": str(addr), "hostname": host})
     cfg["dhcp_reservations"] = out
+    for k in ("share_internet", "isolate_ap_clients", "ap_allow_gui"):
+        cfg[k] = bool(cfg[k])
     return cfg, errs
 
 
@@ -616,9 +622,6 @@ class APManager:
             "ieee80211ac":        True,
             "country":            "US",
             "ap_fallback":        True,
-            "share_internet":     True,
-            "isolate_ap_clients": True,
-            "ap_allow_gui":       False,
             "channel_hop":        False,
             "channel_hop_interval": 30,
             "channel_hop_list":   [],
@@ -717,9 +720,13 @@ class APManager:
             finally:
                 os.unlink(tmp)
         self.save_config(net)
-        if not apply:
-            return True, "Saved. Restart the AP (or use Save & apply) to make it take effect.", net
         running = subprocess.run(["systemctl", "is-active", "--quiet", "onryo-hostapd"]).returncode == 0
+        if not apply:
+            fw = ""
+            if running:                      # internet sharing / isolation apply at once, the rest needs a restart
+                _ok, fw_note = self.apply_sharing()
+                fw = " Internet sharing / isolation changes are already active" + ("" if _ok else " (WARNING: " + fw_note + ")") + "."
+            return True, "Saved. Use Save & apply (or restart the AP) for the address / DHCP / DNS changes to take effect." + fw, net
         if not running:
             return True, "Saved. The AP is not running; the settings are used the next time it starts.", net
         ok, msg = self.start()

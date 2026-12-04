@@ -29,7 +29,7 @@ from service_manager.service_manager import (
 )
 from network_manager.network_manager import (
     list_adapters, set_role, bridge_add, bridge_remove,
-    list_bridge_members, load_wifi_networks, add_wifi_network, remove_wifi_network,
+    list_bridge_members, bridge_status, load_wifi_networks, add_wifi_network, remove_wifi_network,
     discover_adapters, discover_and_autofill, set_friendly_name,
     detect_missing_drivers,
 )
@@ -365,17 +365,28 @@ def api_bridge_add(body: BridgeRequest):
         return {"ok": True}
     except PermissionError as exc:
         raise HTTPException(403, str(exc))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except RuntimeError as exc:           # the helper's reason (e.g. "Wi-Fi client mode cannot be bridged")
+        raise HTTPException(400, str(exc).split("[helper]")[-1].strip() or str(exc))
 
 
 @app.post("/api/network/bridge/remove")
 def api_bridge_remove(body: BridgeRequest):
-    bridge_remove(body.iface, body.bridge)
+    try:
+        bridge_remove(body.iface, body.bridge)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except RuntimeError as exc:
+        raise HTTPException(400, str(exc).split("[helper]")[-1].strip() or str(exc))
     return {"ok": True}
 
 
 @app.get("/api/network/bridge")
 def api_bridge_members():
-    return {"members": list_bridge_members()}
+    st = bridge_status()
+    return {"members": [m["name"] for m in st["members"]], "details": st["members"],
+            "exists": st["exists"], "bridge": st["bridge"], "saved": st["saved"]}
 
 
 @app.get("/api/network/wifi")
@@ -820,9 +831,6 @@ class APConfigBody(BaseModel):
     ieee80211ac: bool = True   # enable VHT on 5 GHz
     country: str = "US"
     ap_fallback: bool = True   # retry with 2.4 GHz ch6 HT20 if the configured radio settings fail
-    share_internet: bool = True   # NAT AP clients out through the uplink (default route)
-    isolate_ap_clients: bool = True   # AP clients: only each other + the public internet (no server/LAN/Docker)
-    ap_allow_gui: bool = False        # when isolating, still let AP clients reach the Onryo web GUI port
     channel_hop: bool = False
     channel_hop_interval: int = 30
     channel_hop_list: list[int] = []
@@ -838,6 +846,9 @@ class APNetBody(BaseModel):
     dns_mode: str = "relay"
     dns_domain: str = ""
     dhcp_reservations: list[dict] = []
+    share_internet: bool = True        # NAT AP clients out through the uplink (default route)
+    isolate_ap_clients: bool = True    # AP clients: only each other + the public internet (no server/LAN/Docker)
+    ap_allow_gui: bool = False         # when isolating, still let AP clients reach the Onryo web GUI port
     apply: bool = False        # also restart a running AP so the change takes effect now
 
 class ChannelHopBody(BaseModel):
@@ -854,11 +865,6 @@ async def api_ap_save(body: APConfigBody, _token: str = Depends(require_auth)):
         _ap.save_config(body.dict(exclude_unset=True))   # only the fields the form sent
     except OSError as exc:
         raise HTTPException(500, f"Could not save AP config: {exc}")
-    # apply the sharing toggle to a running AP right away (harmless if the AP is down)
-    try:
-        _ap.apply_sharing()
-    except Exception:
-        pass
     return {"ok": True}
 
 @app.get("/api/network/ap/network")
