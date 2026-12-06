@@ -70,26 +70,26 @@ The same commands, grouped by problem ("devices get no IP", "adapter not recogni
     sudo systemctl restart onryo-core                # restart just the web GUI / API
     sudo systemctl start onryo-scan.service          # rescan now (the GUI's Rescan button does the same)
     systemctl list-timers onryo-scan.timer           # when the next scan runs
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" journalctl -u onryo-core -f                 # follow the live log of a service
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" journalctl -u onryo-netmgr -u onryo-hostapd -u onryo-dnsmasq -b    # network + AP logs since boot
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" tail -f /var/log/onryo/netmgr.log           # network manager log (also scanner.log, install.log)
+    sudo journalctl -u onryo-core -f                 # follow the live log of a service
+    sudo journalctl -u onryo-netmgr -u onryo-hostapd -u onryo-dnsmasq -b    # network + AP logs since boot
+    sudo tail -f /var/log/onryo/netmgr.log           # network manager log (also scanner.log, install.log)
 
 ### Network and access point
 
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" onryo -diag                                 # full network / AP / DHCP / sharing report
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" ss -lunp 'sport = :67'                      # is dnsmasq listening for DHCP?
+    sudo onryo -diag                                 # full network / AP / DHCP / sharing report
+    sudo ss -lunp 'sport = :67'                      # is dnsmasq listening for DHCP?
     ip -4 addr show dev <ap-adapter>                 # the AP interface must hold the AP address (default 192.168.42.1)
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" iptables -S ONRYO-FWD                       # AP forwarding rules (also ONRYO-IN, ONRYO-OUT)
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" iptables -t nat -S ONRYO-NAT                # internet sharing (NAT) rule
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" journalctl -u onryo-dnsmasq -b -o cat       # DHCP exchanges (DISCOVER / OFFER / REQUEST / ACK)
+    sudo iptables -S ONRYO-FWD                       # AP forwarding rules (also ONRYO-IN, ONRYO-OUT)
+    sudo iptables -t nat -S ONRYO-NAT                # internet sharing (NAT) rule
+    sudo journalctl -u onryo-dnsmasq -b -o cat       # DHCP exchanges (DISCOVER / OFFER / REQUEST / ACK)
 
 Adapter roles, AP settings, bridging and the AP network are set in the web GUI under Network.
 
 ### Wireless drivers
 
     onryo -drivers                                   # what was found, per adapter, and what would be done
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" onryo -repair-drivers                       # repair adapters with no working driver
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" ./driver_setup.sh [options]                 # the same script with every option:
+    sudo onryo -repair-drivers                       # repair adapters with no working driver
+    sudo ./driver_setup.sh [options]                 # the same script with every option:
         --detect            only print what was found (no root needed)
         --repair            unblock, load, re-probe, firmware, DKMS as a last resort
         --dkms              prefer the out-of-tree DKMS drivers (88x2bu / 88XXau)
@@ -102,24 +102,24 @@ Adapter roles, AP settings, bridging and the AP network are set in the web GUI u
 
 Controlled from the Pentest page. From a shell:
 
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" onryo -status                               # Pentest section: monitor mode, recording
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" systemctl status onryo-pentest-capture      # a recording is running (tcpdump)
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" systemctl status onryo-pentest-hop          # channel hopping is running
+    sudo onryo -status                               # Pentest section: monitor mode, recording
+    sudo systemctl status onryo-pentest-capture      # a recording is running (tcpdump)
+    sudo systemctl status onryo-pentest-hop          # channel hopping is running
     ls -lh /var/lib/onryo-captures                   # recordings (.pcap, open in Wireshark)
 
 ### MEGA sync
 
 Set up in the web GUI under Services > MEGA.
 
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" systemctl status onryo-megacmd              # the MEGAcmd server
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" -u onryo env HOME=/opt/onryo mega-whoami    # MEGAcmd's own tools, run as the onryo user
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" -u onryo env HOME=/opt/onryo mega-sync      # (these come from MEGAcmd itself, not from Onryo)
+    sudo systemctl status onryo-megacmd              # the MEGAcmd server
+    sudo -u onryo env HOME=/opt/onryo mega-whoami    # MEGAcmd's own tools, run as the onryo user
+    sudo -u onryo env HOME=/opt/onryo mega-sync      # (these come from MEGAcmd itself, not from Onryo)
 
 ### Install, update, uninstall
 
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" bash install.sh                                          # interactive install (also used to update)
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" bash install.sh --non-interactive --config preseed.json  # unattended, answers from preseed.json
-    SUDO_ASKPASS="$__hermes_sudo_dir/a" sudo "${__hermes_sudo_o[@]}" bash uninstall.sh [--keep-config] [--keep-logs] [--remove-docker]
+    sudo bash install.sh                                          # interactive install (also used to update)
+    sudo bash install.sh --non-interactive --config preseed.json  # unattended, answers from preseed.json
+    sudo bash uninstall.sh [--keep-config] [--keep-logs] [--remove-docker]
 
 ---
 
@@ -273,6 +273,49 @@ Theme preference is saved in localStorage.
     ONRYO_FRONTEND=../frontend uvicorn api.app:app --reload --port 8080
 
 The API docs live at http://localhost:8080/docs.
+
+## Management AP (optional)
+
+Network > **Management AP**. A second, **optional** access point used only to manage this server (web GUI and
+SSH), for when you do not want to use the uplink. Give a second Wi-Fi adapter the **`mgmt`** role (Adapters &
+Wi-Fi tab); without that role nothing runs. It starts with Onryo, independently of the uplink and of the OnryoAP.
+
+- **Hidden by default** (SSID not broadcast; devices must be given the exact name + the WPA2 password). Hiding the
+  name is not security by itself, the password is: it is generated randomly the first time.
+- **No internet**: nothing is forwarded or NATed, no DNS service, no default router is handed out, IPv6 is dropped.
+- **Host only**: its clients can reach DHCP, ping, the web GUI (port 8080) and SSH on this host, each switchable;
+  everything else is dropped (own `ONRYO-MFWD/-MIN/-MOUT` firewall chains, applied before the radio starts; if the
+  firewall cannot be applied the AP is not started). Clients are isolated from each other by default.
+- **No VPN**: the VPN feature never applies to it (the GUI does not offer it and the helper refuses it).
+- Own subnet (default `192.168.43.0/24`), units `onryo-mgmt-hostapd` / `onryo-mgmt-dnsmasq`, configs
+  `/etc/onryo/mgmt-ap.json`, `hostapd-mgmt.conf`, `dnsmasq-mgmt.conf`.
+
+Commands: `sudo onryo -status` (Management AP section), `sudo iptables -S ONRYO-MIN`,
+`journalctl -u onryo-mgmt-hostapd -u onryo-mgmt-dnsmasq -b`.
+
+## VPN (WireGuard)
+
+Network > **VPN**. Optional and **off by default**; WireGuard only (`sudo apt install wireguard-tools`,
+the installer tries it as an optional package).
+
+- **Profiles**: paste or load a standard WireGuard `.conf`. Stored `0600` in `/etc/onryo/vpn/`, the
+  private key is never sent back to the browser. `PreUp/PostUp/PreDown/PostDown` hooks are refused
+  (they would run commands as root).
+- **Uplink VPN**: pick a profile per adapter that has the `uplink` or `client` role. While that adapter
+  carries the default route, the server's traffic (and anything it forwards) goes through the tunnel;
+  an adapter set to "no VPN" connects directly. The tunnel follows the default route (checked every
+  15 s). Policy routing like `wg-quick` (fwmark 51820, table 51820).
+- **Access Point clients**: send the AP's clients through a profile of their own (`ip rule from <AP subnet>`,
+  table 51821; the AP's dnsmasq sends its upstream DNS queries from the AP address so DNS takes the tunnel
+  too). Only forwarded client traffic moves: the AP address, the web GUI and SSH are not routed through it.
+  The profile must send all IPv4 (`AllowedIPs` includes `0.0.0.0/0`). Needs "Share internet" on.
+- **Kill switch** (per tunnel, on by default): an `unreachable default` route in the tunnel's table, so a
+  tunnel that is down or fails to start blocks that traffic instead of leaking it.
+- **Never applied** to the pentest adapter or to the AP adapter as an uplink: the GUI does not offer it and
+  the privileged helper refuses it.
+
+Commands: `sudo onryo -status` (VPN section), `sudo wg show`, `ip rule`, `ip route show table 51820`
+(uplink) / `table 51821` (AP clients).
 
 ## Pentest
 

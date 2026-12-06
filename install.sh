@@ -117,6 +117,8 @@ install_optional() {      # install_optional <label> <pkg> [<pkg> ...]  -> insta
   return 1
 }
 install_optional "Packet capture (tcpdump)" tcpdump || true
+# WireGuard for the optional VPN (Network > VPN). Only needed if you use that feature.
+install_optional "VPN (WireGuard)" wireguard-tools || true
 
 # ---- Wireless adapter drivers (TP-Link Archer T3U/Nano, ALFA AWUS036ACH/AC,
 #      ALFA AWUS036AXM/AXML) -------------------------------------------------
@@ -255,6 +257,8 @@ chown -R "$ONRYO_USER:$ONRYO_USER" "$ONRYO_HOME" "$LOG_DIR"
 # write. (Secrets like the admin hash live in the DB/credentials file, not here.)
 chown -R "$ONRYO_USER:$ONRYO_USER" "$ETC_DIR"
 chmod 755 "$ETC_DIR"
+# VPN profiles (WireGuard private keys): service user only
+mkdir -p "$ETC_DIR/vpn" && chown "$ONRYO_USER:$ONRYO_USER" "$ETC_DIR/vpn" && chmod 700 "$ETC_DIR/vpn"
 
 # Per-install session-signing secret (read by onryo-core via EnvironmentFile).
 # Generated once and kept across re-runs so existing sessions stay valid.

@@ -126,6 +126,34 @@ const HELP_SECTIONS = [
     ]}],
   },
   {
+    id: 'mgmt', title: 'Management AP',
+    intro: 'Optional host-only access point (adapter role <code>mgmt</code>): hidden by default, no internet, no VPN. Units <code>onryo-mgmt-hostapd</code> and <code>onryo-mgmt-dnsmasq</code>; it is started by <code>onryo-netmgr</code> or from Network &gt; Management AP.',
+    groups: [{ name: '', cmds: [
+      ['sudo onryo -status', 'Management AP section: units, AP mode, hidden/broadcast, firewall rules, clients.'],
+      ['sudo systemctl status onryo-mgmt-hostapd onryo-mgmt-dnsmasq', 'Is the radio / DHCP running?'],
+      ['sudo journalctl -u onryo-mgmt-hostapd -u onryo-mgmt-dnsmasq -b --no-pager | tail -40', 'Why it did not start / DHCP exchanges.'],
+      ['sudo iptables -S ONRYO-MIN', 'What its clients may reach on this host (DHCP, ping, GUI port, SSH). Everything else is dropped.'],
+      ['sudo iptables -S ONRYO-MFWD', 'Forwarding is dropped both ways: no internet, no LAN.'],
+      ['ip -4 addr show dev <mgmt-adapter>', 'The adapter must hold the management address (default 192.168.43.1).'],
+      ['sudo cat /var/lib/misc/dnsmasq-mgmt.leases', 'Devices that received an address.'],
+      ['sudo tail -n 30 /var/log/onryo/helper.log', 'Helper errors (role refused, iptables missing, AP mode unsupported).'],
+    ]}],
+  },
+  {
+    id: 'vpn', title: 'VPN (WireGuard)',
+    intro: 'Network &gt; VPN. Tunnels <code>onryo-vpn0</code> (uplink) and <code>onryo-vpn1</code> (AP clients) exist only while enabled. Routing tables: 51820 = uplink, 51821 = AP clients.',
+    groups: [{ name: '', cmds: [
+      ['sudo onryo -status', 'VPN section: which profile is up on the uplink / for the AP clients.'],
+      ['sudo wg show', 'Handshake time and transfer counters (no handshake = wrong keys/endpoint or the server is unreachable).'],
+      ['ip rule', 'Policy rules: pref 95/96 = uplink VPN, pref 85/90 = AP clients VPN.'],
+      ['ip route show table 51820', 'Uplink tunnel routes (an "unreachable default" line is the kill switch).'],
+      ['ip route show table 51821', 'AP clients tunnel routes.'],
+      ['sudo apt install wireguard-tools', 'The wg command is missing.'],
+      ['sudo tail -n 30 /var/log/onryo/helper.log', 'Why a tunnel did not come up (bad profile, no wireguard module, ...).'],
+      ['curl -s https://ifconfig.me ; echo', 'Your public address as the server sees it (should be the VPN\'s when the uplink VPN is on).'],
+    ]}],
+  },
+  {
     id: 'pentest', title: 'Pentest',
     intro: 'Controlled from the Pentest page. Monitor mode strips every uplink function from the adapter; recordings are .pcap files you can open in Wireshark.',
     groups: [{ name: '', cmds: [

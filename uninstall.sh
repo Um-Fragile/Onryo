@@ -17,6 +17,12 @@ SYSTEMD_DIR="/etc/systemd/system"
 # remove the AP's internet-sharing (NAT/forward) rules before the helper disappears
 [[ -x /opt/onryo/backend/privileged_helper/helper.sh ]] && /opt/onryo/backend/privileged_helper/helper.sh ap-share off >/dev/null 2>&1 || true
 
+# remove the management AP firewall chains
+[[ -x /opt/onryo/backend/privileged_helper/helper.sh ]] && /opt/onryo/backend/privileged_helper/helper.sh mgmt-fw off >/dev/null 2>&1 || true
+
+# remove the VPN tunnels (routing rules, kill switch, interfaces)
+[[ -x /opt/onryo/backend/privileged_helper/helper.sh ]] && /opt/onryo/backend/privileged_helper/helper.sh vpn-down all >/dev/null 2>&1 || true
+
 # give the pentest adapter back to the host (also stops a running capture)
 [[ -x /opt/onryo/backend/privileged_helper/helper.sh ]] && /opt/onryo/backend/privileged_helper/helper.sh pentest-down >/dev/null 2>&1 || true
 
@@ -63,7 +69,7 @@ systemctl disable onryo-scan.service    2>/dev/null || true
 systemctl disable onryo-input-guard.service 2>/dev/null || true
 rm -f /usr/local/bin/onryo
 systemctl disable --now onryo-megacmd.service 2>/dev/null || true
-systemctl stop onryo-hostapd.service onryo-dnsmasq.service 2>/dev/null || true
+systemctl stop onryo-hostapd.service onryo-dnsmasq.service onryo-mgmt-hostapd.service onryo-mgmt-dnsmasq.service 2>/dev/null || true
 systemctl unmask hostapd.service 2>/dev/null || true
 rm -rf /etc/systemd/system/NetworkManager-wait-online.service.d/onryo-timeout.conf /etc/systemd/system/systemd-networkd-wait-online.service.d/onryo-timeout.conf
 

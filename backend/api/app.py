@@ -35,6 +35,8 @@ from network_manager.network_manager import (
 )
 from network_manager.ap_manager import APManager, DEFAULT_NET
 from pentest_net import pentest_net as _pt
+from vpn_manager import vpn_manager as _vpn
+from mgmt_ap import mgmt_ap as _mgmt
 from docker_manager.docker_manager import (
     list_containers, start_container, stop_container,
     restart_container, remove_container, container_logs, pull_image, list_images,
@@ -94,6 +96,19 @@ async def auth_gate(request: Request, call_next):
 async def startup():
     init_db()
     run_scan()
+    asyncio.create_task(_vpn_watchdog())
+
+
+async def _vpn_watchdog():
+    """Keeps the uplink VPN matched to whichever adapter carries the default route (it can change
+    when a link drops or comes up). Does nothing - one small file read - while the VPN is off."""
+    await asyncio.sleep(10)
+    while True:
+        try:
+            await asyncio.to_thread(_vpn.reconcile_uplink)
+        except Exception as exc:            # noqa: BLE001
+            logger.warning("VPN watchdog: %s", exc)
+        await asyncio.sleep(15)
 
 
 # ---------------------------------------------------------------------------
@@ -940,6 +955,151 @@ async def api_ap_net_save(body: APNetBody, _token: str = Depends(require_auth)):
     if not ok:
         raise HTTPException(400, msg)
     return {"ok": True, "message": msg, "settings": settings}
+
+# ---- Management AP: optional hidden, host-only access point (role "mgmt"); no internet, no VPN ----------
+class MgmtAPBody(BaseModel):
+    ssid: str | None = None
+    password: str | None = None
+    hidden: bool | None = None
+    band: str | None = None
+    channel: int | None = None
+    width: int | None = None
+    ieee80211ac: bool | None = None
+    country: str | None = None
+    ap_fallback: bool | None = None
+    client_isolation: bool | None = None
+    ap_ip: str | None = None
+    ap_prefix: int | None = None
+    dhcp_start: str | None = None
+    dhcp_end: str | None = None
+    dhcp_lease: str | None = None
+    allow_gui: bool | None = None
+    allow_ssh: bool | None = None
+    ssh_port: int | None = None
+    apply: bool = False
+
+@app.get("/api/network/mgmt-ap")
+async def api_mgmt_get(_token: str = Depends(require_auth)):
+    return {"config": _mgmt.get_config(), "status": await asyncio.to_thread(_mgmt.status),
+            "clients": _mgmt.clients(), "defaults": _mgmt.DEFAULTS}
+
+@app.post("/api/network/mgmt-ap")
+async def api_mgmt_save(body: MgmtAPBody, _token: str = Depends(require_auth)):
+    data = body.dict(exclude_none=True)
+    apply = data.pop("apply", False)
+    try:
+        ok, msg, cfg = await asyncio.to_thread(_mgmt.save_and_apply, data, apply)
+    except OSError as exc:
+        raise HTTPException(500, f"Could not save the management AP settings: {exc}")
+    if not ok:
+        raise HTTPException(400, msg)
+    return {"ok": True, "message": msg, "config": cfg}
+
+@app.post("/api/network/mgmt-ap/start")
+async def api_mgmt_start(_token: str = Depends(require_auth)):
+    ok, msg = await asyncio.to_thread(_mgmt.start)
+    if not ok:
+        raise HTTPException(400, msg)
+    return {"ok": True, "message": msg}
+
+@app.post("/api/network/mgmt-ap/stop")
+async def api_mgmt_stop(_token: str = Depends(require_auth)):
+    ok, msg = await asyncio.to_thread(_mgmt.stop)
+    if not ok:
+        raise HTTPException(400, msg)
+    return {"ok": True, "message": msg}
+
+@app.post("/api/network/mgmt-ap/regen-password")
+async def api_mgmt_regen(_token: str = Depends(require_auth)):
+    try:
+        return {"password": _mgmt.regen_password()}
+    except OSError as exc:
+        raise HTTPException(500, f"Could not save the management AP settings: {exc}")
+
+# ---- VPN (WireGuard): per-uplink-adapter tunnel + optional tunnel for the AP's clients -------------------
+class VPNProfileBody(BaseModel):
+    name: str
+    config: str
+
+class VPNConfigBody(BaseModel):
+    uplink_enabled: bool = False
+    uplink_killswitch: bool = True
+    uplinks: dict[str, str] = {}       # {adapter MAC: profile name, "" = no VPN}
+    ap_enabled: bool = False
+    ap_profile: str = ""
+    ap_killswitch: bool = True
+
+@app.get("/api/vpn")
+async def api_vpn_get(_token: str = Depends(require_auth)):
+    return {
+        "config": _vpn.load_config(),
+        "profiles": await asyncio.to_thread(_vpn.list_profiles),
+        "adapters": await asyncio.to_thread(_vpn.eligible_adapters),
+        "status": await asyncio.to_thread(_vpn.status),
+    }
+
+@app.post("/api/vpn/profiles")
+async def api_vpn_profile_add(body: VPNProfileBody, _token: str = Depends(require_auth)):
+    try:
+        info = _vpn.add_profile(body.name, body.config)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except OSError as exc:
+        raise HTTPException(500, f"Could not save the profile: {exc}")
+    # a profile that is in use was replaced: re-apply so the new keys/endpoint take effect
+    cfg = _vpn.load_config()
+    if body.name in cfg["uplinks"].values() and cfg["uplink_enabled"]:
+        await asyncio.to_thread(_vpn.reconcile_uplink, True)
+    if cfg["ap_profile"] == body.name and cfg["ap_enabled"] and _ap_running():
+        await asyncio.to_thread(_ap.apply_vpn)
+    return {"ok": True, "profile": info}
+
+@app.delete("/api/vpn/profiles/{name}")
+async def api_vpn_profile_delete(name: str, _token: str = Depends(require_auth)):
+    try:
+        _vpn.delete_profile(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc))
+    except FileNotFoundError:
+        raise HTTPException(404, "No such profile")
+    return {"ok": True}
+
+def _ap_running() -> bool:
+    import subprocess
+    return subprocess.run(["systemctl", "is-active", "--quiet", "onryo-hostapd"]).returncode == 0
+
+@app.post("/api/vpn/config")
+async def api_vpn_config(body: VPNConfigBody, _token: str = Depends(require_auth)):
+    cfg, errs = _vpn.save_config(body.dict(exclude_unset=True))
+    if errs:
+        raise HTTPException(400, " ".join(errs))
+    notes, failed = [], []
+    ok_up, msg_up = await asyncio.to_thread(_vpn.reconcile_uplink, True)
+    if not ok_up:
+        failed.append("uplink VPN: " + msg_up)
+    elif cfg["uplink_enabled"] or "removed" in msg_up:
+        notes.append("Uplink: " + msg_up)
+    if _ap_running():
+        ok_ap, msg_ap = await asyncio.to_thread(_ap.apply_vpn)
+        if not ok_ap:
+            failed.append("AP VPN: " + msg_ap)
+        else:
+            notes.append("AP: " + (msg_ap or "VPN off"))
+    else:
+        notes.append("AP is not running: its VPN setting is used the next time it starts.")
+    if failed:
+        raise HTTPException(400, "Saved, but applying failed - " + "; ".join(failed))
+    return {"ok": True, "config": cfg, "message": " | ".join(notes) or "Saved."}
+
+@app.post("/api/vpn/reapply")
+async def api_vpn_reapply(_token: str = Depends(require_auth)):
+    ok, msg = await asyncio.to_thread(_vpn.reconcile_uplink, True)
+    if _ap_running():
+        ok2, msg2 = await asyncio.to_thread(_ap.apply_vpn)
+        ok, msg = ok and ok2, f"{msg} | AP: {msg2}"
+    if not ok:
+        raise HTTPException(400, msg)
+    return {"ok": True, "message": msg}
 
 # ---- pentest: monitor-mode adapter with every uplink function stripped ------------------------------
 class PentestCaptureBody(BaseModel):

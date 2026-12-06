@@ -263,6 +263,311 @@ pt_teardown() {
   rm -f "$PT_STATE"
 }
 
+# ---- VPN (WireGuard): optional tunnel for the uplink and/or the Wi-Fi AP clients ----------------
+# Two independent tunnels, each from a profile in /etc/onryo/vpn/<name>.conf:
+#   uplink : everything this server (and anything it forwards) sends out through the uplink goes
+#            through the tunnel. Policy routing, wg-quick style: the tunnel's own packets carry
+#            fwmark 51820 and use the normal routing table, everything else uses table 51820.
+#   ap     : ONLY forwarded traffic from the AP clients' subnet goes through the tunnel
+#            (ip rule "from <ap subnet>" -> table 51821). The server's own traffic, its GUI/SSH
+#            and the AP address itself are never touched; the AP's DNS queries are source-bound
+#            to the AP address by dnsmasq so they take the tunnel too.
+# NEVER applied to the pentest adapter or to a bare 'ap' adapter's own management address: the
+# carrier adapter must have the role uplink/client (uplink tunnel) or ap (AP clients' tunnel).
+# Kill switch: an 'unreachable default' route in the tunnel's table, so when the tunnel is
+# down/gone the traffic is dropped instead of leaking out the normal way.
+# Profiles are parsed and rewritten here (allow-list of keys): PostUp/PreUp/... script hooks are
+# refused, nothing from the profile is ever executed as root.
+VPN_ETC="${ONRYO_ETC:-/etc/onryo}/vpn"
+VPN_RUN="${ONRYO_RUN_DIR:-/run}"
+VPN_MARK=51820
+VPN_AP_TABLE=51821
+VPN_NAME_RE='^[A-Za-z0-9_-]{1,32}$'
+
+vpn_if()    { case "$1" in uplink) echo onryo-vpn0 ;; ap) echo onryo-vpn1 ;; esac; }
+vpn_state() { echo "$VPN_RUN/onryo-vpn-$1.state"; }
+vst()       { [[ -f "$1" ]] || return 0; { sed -n "s/^$2=//p" "$1" | head -n1; } || true; }
+
+# vpn_parse <profile.conf> <out-setconf-file>  -> key=value lines on stdout (address/dns/mtu/allowed/endpoint)
+vpn_parse() {
+  python3 - "$1" "$2" <<'PY'
+import ipaddress, os, re, sys
+src, out = sys.argv[1], sys.argv[2]
+B64 = re.compile(r'^[A-Za-z0-9+/]{43}=$')
+EP  = re.compile(r'^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]{1,253}):[0-9]{1,5}$')
+HOOKS = {'preup', 'postup', 'predown', 'postdown'}
+errs, iface, peers, sec = [], {}, [], None
+def err(n, m): errs.append(f"line {n}: {m}")
+try:
+    lines = open(src, encoding='utf-8').read().splitlines()
+except Exception:
+    print("profile is not readable text"); sys.exit(1)
+for n, raw in enumerate(lines, 1):
+    line = raw.split('#', 1)[0].strip()
+    if not line:
+        continue
+    if line.startswith('['):
+        name = line.strip('[] \t').lower()
+        if name == 'interface': sec = iface
+        elif name == 'peer':    sec = {}; peers.append(sec)
+        else: err(n, "unknown section"); sec = None
+        continue
+    if '=' not in line or sec is None:
+        err(n, "not a 'key = value' line"); continue
+    k, v = (x.strip() for x in line.split('=', 1))
+    k = k.lower()
+    if k in HOOKS:
+        err(n, "script hooks (PreUp/PostUp/PreDown/PostDown) are not supported"); continue
+    allowed = {'privatekey', 'address', 'dns', 'mtu', 'listenport', 'table', 'fwmark', 'saveconfig'} if sec is iface \
+        else {'publickey', 'presharedkey', 'allowedips', 'endpoint', 'persistentkeepalive'}
+    if k not in allowed:
+        err(n, f"unsupported key {k!r}"); continue
+    sec.setdefault(k, []).append(v)
+if errs:
+    print("; ".join(errs[:5])); sys.exit(1)
+def one(d, k):
+    return d[k][-1] if k in d else None
+priv = one(iface, 'privatekey')
+if not priv or not B64.match(priv):
+    print("[Interface] needs a valid PrivateKey"); sys.exit(1)
+addrs, dns, allowed_all = [], [], []
+try:
+    for v in iface.get('address', []):
+        for a in v.split(','):
+            if a.strip(): addrs.append(str(ipaddress.ip_interface(a.strip())))
+    for v in iface.get('dns', []):
+        for a in v.split(','):
+            a = a.strip()
+            try: dns.append(str(ipaddress.ip_address(a)))
+            except ValueError: pass            # search domains are ignored
+except ValueError as e:
+    print(f"bad address: {e}"); sys.exit(1)
+if not addrs:
+    print("[Interface] needs an Address"); sys.exit(1)
+mtu = one(iface, 'mtu')
+if mtu is not None and not (mtu.isdigit() and 576 <= int(mtu) <= 9000):
+    print("MTU must be a number between 576 and 9000"); sys.exit(1)
+if not peers:
+    print("at least one [Peer] is needed"); sys.exit(1)
+conf = [f"[Interface]\nPrivateKey = {priv}\nFwMark = {os.environ.get('VPN_MARK', '51820')}\n"]
+endpoint = ''
+for p in peers:
+    pk = one(p, 'publickey')
+    if not pk or not B64.match(pk):
+        print("every [Peer] needs a valid PublicKey"); sys.exit(1)
+    ips = []
+    try:
+        for v in p.get('allowedips', []):
+            for a in v.split(','):
+                if a.strip(): ips.append(str(ipaddress.ip_network(a.strip(), strict=False)))
+    except ValueError as e:
+        print(f"bad AllowedIPs: {e}"); sys.exit(1)
+    if not ips:
+        print("every [Peer] needs AllowedIPs"); sys.exit(1)
+    allowed_all += ips
+    block = f"[Peer]\nPublicKey = {pk}\nAllowedIPs = {', '.join(ips)}\n"
+    psk = one(p, 'presharedkey')
+    if psk:
+        if not B64.match(psk): print("bad PresharedKey"); sys.exit(1)
+        block += f"PresharedKey = {psk}\n"
+    ep = one(p, 'endpoint')
+    if ep:
+        if not EP.match(ep) or not 0 < int(ep.rsplit(':', 1)[1]) < 65536:
+            print("bad Endpoint (use host:port)"); sys.exit(1)
+        block += f"Endpoint = {ep}\n"; endpoint = endpoint or ep
+    ka = one(p, 'persistentkeepalive')
+    if ka:
+        if not (ka.isdigit() and int(ka) <= 65535): print("bad PersistentKeepalive"); sys.exit(1)
+        block += f"PersistentKeepalive = {ka}\n"
+    conf.append(block)
+fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+with os.fdopen(fd, 'w') as fh:
+    fh.write("\n".join(conf))
+for a in addrs: print(f"address={a}")
+for a in dns: print(f"dns={a}")
+if mtu: print(f"mtu={mtu}")
+for a in allowed_all: print(f"allowed={a}")
+print(f"endpoint={endpoint}")
+PY
+}
+
+# vpn_down <uplink|ap>  (idempotent; removes only Onryo's own rules/routes/interface)
+vpn_down() {
+  local W="$1" ST IF F SUBNET
+  ST=$(vpn_state "$W"); IF=$(vpn_if "$W")
+  [[ -n "$IF" ]] || return 0
+  SUBNET=$(vst "$ST" subnet)
+  if [[ "$W" == uplink ]]; then
+    for F in 4 6; do
+      while ip -"$F" rule del pref 95 2>/dev/null; do :; done
+      while ip -"$F" rule del pref 96 2>/dev/null; do :; done
+      ip -"$F" route flush table "$VPN_MARK" 2>/dev/null || true
+    done
+  else
+    while ip -4 rule del pref 85 2>/dev/null; do :; done
+    while ip -4 rule del pref 90 2>/dev/null; do :; done
+    ip -4 route flush table "$VPN_AP_TABLE" 2>/dev/null || true
+  fi
+  if [[ -d "/sys/class/net/$IF" ]]; then ip link del "$IF" 2>/dev/null || true; fi
+  rm -f "$ST"
+}
+
+# vpn_up <uplink|ap> <profile> <killswitch 0|1> <carrier-iface>
+#   uplink: carrier = the adapter currently carrying the default route (role uplink or client)
+#   ap    : carrier = the AP adapter (role ap); it must already hold its AP address
+vpn_up() {
+  local W="$1" PROF="$2" KS="$3" CARRIER="$4" IF TABLE CONF TMP META MAC SUBNET CIDR F A V4FULL=0 V6FULL=0 MTU="" DNS="" ST
+  local -a ADDRS=() ALLOWED=()
+  [[ "$W" =~ ^(uplink|ap)$ ]]          || { log "DENIED: bad vpn target"; return 1; }
+  [[ "$PROF" =~ $VPN_NAME_RE ]]        || { log "DENIED: bad VPN profile name"; return 1; }
+  [[ "$KS" =~ ^[01]$ ]]                || { log "DENIED: bad kill-switch flag"; return 1; }
+  [[ "$CARRIER" =~ ^[a-zA-Z0-9_.-]{1,15}$ && -d "/sys/class/net/$CARRIER" ]] || { log "ERROR: interface '$CARRIER' does not exist"; return 1; }
+  command -v wg >/dev/null 2>&1 || { log "ERROR: WireGuard tools are not installed (sudo apt install wireguard-tools)"; return 1; }
+  command -v ip >/dev/null 2>&1 || { log "ERROR: iproute2 'ip' not found"; return 1; }
+  MAC=$(<"/sys/class/net/$CARRIER/address")
+  if [[ "$W" == ap ]]; then
+    role_is "$MAC" ap || { log "DENIED: $CARRIER ($MAC) does not have the 'ap' role - the AP VPN only applies to the Access Point's clients"; return 1; }
+  else
+    if ! role_is "$MAC" uplink && ! role_is "$MAC" client; then
+      log "DENIED: $CARRIER ($MAC) is not an uplink/client adapter - a VPN is never applied to the AP or pentest adapters"; return 1
+    fi
+  fi
+  IF=$(vpn_if "$W"); ST=$(vpn_state "$W")
+  CONF="$VPN_ETC/$PROF.conf"
+  [[ -f "$CONF" && ! -L "$CONF" ]] || { log "ERROR: VPN profile '$PROF' does not exist"; return 1; }
+  TMP=$(mktemp "$VPN_RUN/onryo-vpn.XXXXXX") || { log "ERROR: cannot create a temp file in $VPN_RUN"; return 1; }
+  if ! META=$(VPN_MARK="$VPN_MARK" vpn_parse "$CONF" "$TMP" 2>&1); then
+    rm -f "$TMP"; log "ERROR: VPN profile '$PROF' is invalid: $META"; return 1
+  fi
+  while IFS== read -r A F; do
+    case "$A" in
+      address) ADDRS+=("$F") ;;
+      dns)     DNS="$DNS $F" ;;
+      mtu)     MTU="$F" ;;
+      allowed) ALLOWED+=("$F")
+               if [[ "$F" == 0.0.0.0/0 ]]; then V4FULL=1; fi
+               if [[ "$F" == ::/0 ]]; then V6FULL=1; fi ;;
+    esac
+  done <<< "$META"
+  if [[ "$W" == ap ]]; then
+    [[ "$V4FULL" == 1 ]] || { rm -f "$TMP"; log "ERROR: for the AP the profile's AllowedIPs must include 0.0.0.0/0 (all IPv4 traffic through the VPN)"; return 1; }
+    CIDR=$(ip -4 -o addr show dev "$CARRIER" 2>/dev/null | awk '{print $4; exit}')
+    [[ -n "$CIDR" ]] || { rm -f "$TMP"; log "ERROR: $CARRIER has no IPv4 address yet (start the AP first)"; return 1; }
+    SUBNET=$(python3 -c 'import ipaddress,sys; print(ipaddress.ip_interface(sys.argv[1]).network)' "$CIDR") \
+      || { rm -f "$TMP"; log "ERROR: bad address $CIDR"; return 1; }
+    TABLE="$VPN_AP_TABLE"
+  else
+    SUBNET=""; TABLE="$VPN_MARK"
+  fi
+
+  vpn_down "$W"
+  log "vpn-up $W: profile '$PROF' carrier $CARRIER killswitch=$KS"
+  # 1. the interface (created BEFORE any rule so a hostname endpoint can still be resolved)
+  local OK=1 WHY=""
+  if ! ip link add "$IF" type wireguard 2>/dev/null; then
+    OK=0; WHY="could not create a WireGuard interface (kernel wireguard module missing? try: sudo modprobe wireguard)"
+  elif ! WHY=$(wg setconf "$IF" "$TMP" 2>&1); then
+    OK=0
+  fi
+  rm -f "$TMP"
+  # 2. kill switch first: drop instead of leak, whatever happens next
+  if [[ "$W" == uplink ]]; then
+    if ! { ip -4 rule add pref 95 table main suppress_prefixlength 0 && ip -4 rule add pref 96 not fwmark "$VPN_MARK" table "$TABLE"; }; then
+      log "ERROR: could not add routing rules"; ip link del "$IF" 2>/dev/null || true; vpn_down "$W"; return 1
+    fi
+    # IPv6 is best effort (the kernel may have it disabled)
+    ip -6 rule add pref 95 table main suppress_prefixlength 0 2>/dev/null || true
+    ip -6 rule add pref 96 not fwmark "$VPN_MARK" table "$TABLE" 2>/dev/null || true
+  else
+    if ! { ip -4 rule add pref 85 from "$SUBNET" table main suppress_prefixlength 0 && ip -4 rule add pref 90 from "$SUBNET" table "$TABLE"; }; then
+      log "ERROR: could not add routing rules"; ip link del "$IF" 2>/dev/null || true; vpn_down "$W"; return 1
+    fi
+  fi
+  if [[ "$KS" == 1 && "$V4FULL" == 1 ]]; then
+    ip -4 route replace unreachable default metric 4000 table "$TABLE" 2>/dev/null || true
+    if [[ "$W" == uplink && "$V6FULL" == 0 ]]; then      # no IPv6 through the tunnel: block it rather than leak it
+      ip -6 route replace unreachable default metric 4000 table "$TABLE" 2>/dev/null || true
+    fi
+  fi
+  if [[ "$OK" == 0 ]]; then
+    ip link del "$IF" 2>/dev/null || true
+    printf 'profile=%s\ncarrier=%s\nkillswitch=%s\nsubnet=%s\nstatus=blocked\n' "$PROF" "$CARRIER" "$KS" "$SUBNET" > "$ST"
+    chmod 644 "$ST"
+    if [[ "$KS" == 0 ]]; then vpn_down "$W"; fi
+    local NOTE=""
+    if [[ "$KS" == 1 && "$V4FULL" == 1 ]]; then NOTE=" - kill switch is ON, so that traffic is blocked until the tunnel works"; fi
+    log "ERROR: tunnel could not be brought up: ${WHY##*$'\n'}$NOTE"
+    return 1
+  fi
+  # 3. addresses, mtu, up, routes
+  for A in "${ADDRS[@]}"; do ip addr add "$A" dev "$IF" 2>/dev/null || true; done
+  if [[ -n "$MTU" ]]; then ip link set "$IF" mtu "$MTU" 2>/dev/null || true; fi
+  ip link set "$IF" up
+  sysctl -qw "net.ipv4.conf.${IF}.rp_filter=2" 2>/dev/null || true
+  for A in "${ALLOWED[@]}"; do
+    if [[ "$A" == *:* ]]; then F=6; else F=4; fi
+    if [[ "$W" == ap && "$F" == 6 ]]; then continue; fi        # the AP is IPv4 only
+    ip -"$F" route replace "$A" dev "$IF" table "$TABLE" 2>/dev/null || log "WARN: could not route $A through $IF"
+  done
+  # 4. DNS of the uplink tunnel (best effort; the AP's dnsmasq sends its queries through the tunnel itself)
+  if [[ "$W" == uplink && "$V4FULL" == 1 && -n "$DNS" ]] && command -v resolvectl >/dev/null 2>&1; then
+    # shellcheck disable=SC2086
+    resolvectl dns "$IF" $DNS 2>/dev/null && resolvectl domain "$IF" '~.' 2>/dev/null || log "WARN: could not set the tunnel DNS with resolvectl (DNS may still use the uplink's servers)"
+  fi
+  printf 'profile=%s\ncarrier=%s\nkillswitch=%s\nsubnet=%s\nstatus=up\n' "$PROF" "$CARRIER" "$KS" "$SUBNET" > "$ST"
+  chmod 644 "$ST"
+  log "vpn-up $W: $IF is up (profile '$PROF')"
+}
+
+# ---- Management AP firewall: the clients of the 'mgmt' adapter reach THIS HOST only -------------
+# Own chains (ONRYO-MFWD / -MIN / -MOUT) in iptables and ip6tables, separate from the main AP's
+# ONRYO-* chains, rebuilt on every start and removed on stop:
+#   FORWARD : everything to/from the interface is dropped  -> no internet, no LAN, no Docker
+#   INPUT   : established, DHCP (udp 67), ping, optionally the web GUI port and SSH; the rest dropped
+#   OUTPUT  : only replies (established, DHCP) go out; the server never initiates traffic to it
+#   IPv6    : dropped in/out/forward
+mgmt_fw_clear() {
+  local T C
+  for T in $(_fw_tools); do
+    while $T -w -D FORWARD -j ONRYO-MFWD 2>/dev/null; do :; done
+    while $T -w -D INPUT   -j ONRYO-MIN  2>/dev/null; do :; done
+    while $T -w -D OUTPUT  -j ONRYO-MOUT 2>/dev/null; do :; done
+    for C in ONRYO-MFWD ONRYO-MIN ONRYO-MOUT; do $T -w -F $C 2>/dev/null || true; $T -w -X $C 2>/dev/null || true; done
+  done
+}
+
+# mgmt_fw_on <iface> <gui-port|0> <ssh-port|0>
+mgmt_fw_on() {
+  local IFACE="$1" GUI="${2:-0}" SSH="${3:-0}"
+  command -v iptables >/dev/null 2>&1 || { log "ERROR: iptables is not installed (apt install iptables) - cannot set up the management AP firewall"; return 1; }
+  [[ "$GUI" =~ ^[0-9]{1,5}$ && "$SSH" =~ ^[0-9]{1,5}$ ]] || { log "DENIED: bad mgmt-fw arguments"; return 1; }
+  mgmt_fw_clear
+  iptables -w -N ONRYO-MFWD
+  iptables -w -A ONRYO-MFWD -i "$IFACE" -j DROP
+  iptables -w -A ONRYO-MFWD -o "$IFACE" -j DROP
+  iptables -w -I FORWARD 1 -j ONRYO-MFWD
+  iptables -w -N ONRYO-MIN
+  iptables -w -A ONRYO-MIN -i "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  iptables -w -A ONRYO-MIN -i "$IFACE" -p udp --dport 67 -j ACCEPT                       # DHCP
+  iptables -w -A ONRYO-MIN -i "$IFACE" -p icmp --icmp-type echo-request -j ACCEPT        # ping the host
+  if [[ "$GUI" != 0 ]]; then iptables -w -A ONRYO-MIN -i "$IFACE" -p tcp --dport "$GUI" -j ACCEPT; fi
+  if [[ "$SSH" != 0 ]]; then iptables -w -A ONRYO-MIN -i "$IFACE" -p tcp --dport "$SSH" -j ACCEPT; fi
+  iptables -w -A ONRYO-MIN -i "$IFACE" -j DROP
+  iptables -w -I INPUT 1 -j ONRYO-MIN
+  iptables -w -N ONRYO-MOUT
+  iptables -w -A ONRYO-MOUT -o "$IFACE" -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT
+  iptables -w -A ONRYO-MOUT -o "$IFACE" -p udp --sport 67 --dport 68 -j ACCEPT           # DHCP replies
+  iptables -w -A ONRYO-MOUT -o "$IFACE" -j DROP
+  iptables -w -I OUTPUT 1 -j ONRYO-MOUT
+  if command -v ip6tables >/dev/null 2>&1; then
+    ip6tables -w -N ONRYO-MIN;  ip6tables -w -A ONRYO-MIN  -i "$IFACE" -j DROP; ip6tables -w -I INPUT 1 -j ONRYO-MIN
+    ip6tables -w -N ONRYO-MOUT; ip6tables -w -A ONRYO-MOUT -o "$IFACE" -j DROP; ip6tables -w -I OUTPUT 1 -j ONRYO-MOUT
+    ip6tables -w -N ONRYO-MFWD; ip6tables -w -A ONRYO-MFWD -i "$IFACE" -j DROP; ip6tables -w -A ONRYO-MFWD -o "$IFACE" -j DROP
+    ip6tables -w -I FORWARD 1 -j ONRYO-MFWD
+  fi
+  log "mgmt-fw on: $IFACE gui_port=$GUI ssh_port=$SSH (host only: no forwarding, no internet)"
+}
+
 ACTION="${1:-}"
 shift || true
 
@@ -332,6 +637,10 @@ case "$ACTION" in
     [[ "$IFACE" != "$BRIDGE" ]] || { log "ERROR: cannot add a bridge to itself"; exit 1; }
     [[ -d "/sys/class/net/$IFACE" ]] || { log "ERROR: interface $IFACE does not exist (is the adapter plugged in / its driver loaded?)"; exit 1; }
     log "bridge-add $IFACE -> $BRIDGE"
+    if role_is "$(<"/sys/class/net/$IFACE/address")" mgmt; then
+      log "ERROR: $IFACE is the management AP adapter. Its address and DHCP server live on this interface, it cannot be bridged."
+      exit 1
+    fi
     if role_is "$(<"/sys/class/net/$IFACE/address")" pentest; then
       log "ERROR: $IFACE is the pentest adapter. It is stripped of every uplink function and cannot be bridged."
       exit 1
@@ -437,6 +746,7 @@ case "$ACTION" in
     log "ap-teardown $IFACE"
     systemctl stop onryo-hostapd onryo-dnsmasq 2>/dev/null || true
     share_off || true
+    vpn_down ap || true
     ip addr flush dev "$IFACE" 2>/dev/null || true
     ;;
 
@@ -747,6 +1057,102 @@ EOF
   lockout-release)
     log "lockout-release – signaling input guard"
     systemctl kill --signal=SIGTERM onryo-input-guard.service 2>/dev/null || true
+    ;;
+
+  # --- Management AP (role 'mgmt'): host-only access point, hidden by default, no internet ----
+  mgmt-setup)
+    # mgmt-setup <iface> <ip/prefix>   (same interface preparation as ap-setup, for the mgmt adapter only)
+    IFACE="${1:-}"
+    [[ "$IFACE" =~ ^[a-zA-Z0-9_]+$ && -d "/sys/class/net/$IFACE" ]] || { log "DENIED: bad iface '$IFACE'"; exit 1; }
+    role_is "$(<"/sys/class/net/$IFACE/address")" mgmt || { log "DENIED: $IFACE does not have the 'mgmt' role"; exit 1; }
+    "$0" ap-setup "$IFACE" "${2:-}"
+    ;;
+
+  mgmt-fw)
+    # mgmt-fw on <iface> <gui-port|0> <ssh-port|0> | mgmt-fw off
+    case "${1:-}" in
+      on)
+        IFACE="${2:-}"
+        [[ "$IFACE" =~ ^[a-zA-Z0-9_]+$ && -d "/sys/class/net/$IFACE" ]] || { log "DENIED: bad iface '$IFACE'"; exit 1; }
+        role_is "$(<"/sys/class/net/$IFACE/address")" mgmt || { log "DENIED: $IFACE does not have the 'mgmt' role"; exit 1; }
+        mgmt_fw_on "$IFACE" "${3:-0}" "${4:-0}" || exit 1
+        ;;
+      off) log "mgmt-fw off"; mgmt_fw_clear ;;
+      *)   log "DENIED: mgmt-fw ${1:-}"; exit 1 ;;
+    esac
+    ;;
+
+  mgmt-start-daemons)
+    log "mgmt-start-daemons"
+    systemctl reset-failed onryo-mgmt-hostapd onryo-mgmt-dnsmasq 2>/dev/null || true
+    systemctl restart --no-block onryo-mgmt-hostapd
+    systemctl restart --no-block onryo-mgmt-dnsmasq
+    for ((i=0; i<30; i++)); do
+      A=$(systemctl is-active onryo-mgmt-hostapd 2>/dev/null || true)
+      D=$(systemctl is-active onryo-mgmt-dnsmasq 2>/dev/null || true)
+      if [[ "$A" == active && "$D" == active ]]; then break; fi
+      if [[ "$A" == failed || "$D" == failed ]]; then break; fi
+      sleep 0.5
+    done
+    sleep 2
+    for U in onryo-mgmt-hostapd onryo-mgmt-dnsmasq; do
+      if ! systemctl is-active --quiet "$U"; then
+        log "$U failed to stay running (state: $(systemctl is-active "$U" 2>/dev/null || true)):"
+        journalctl -u "$U" -n 8 --no-pager 2>&1 | tail -8 >&2 || true
+        exit 1
+      fi
+    done
+    ;;
+
+  mgmt-teardown)
+    # mgmt-teardown <iface|none>
+    IFACE="${1:-none}"
+    log "mgmt-teardown $IFACE"
+    systemctl stop onryo-mgmt-hostapd onryo-mgmt-dnsmasq 2>/dev/null || true
+    mgmt_fw_clear || true
+    if [[ "$IFACE" =~ ^[a-zA-Z0-9_]+$ && "$IFACE" != none && -d "/sys/class/net/$IFACE" ]] \
+       && role_is "$(<"/sys/class/net/$IFACE/address")" mgmt; then
+      ip addr flush dev "$IFACE" 2>/dev/null || true
+    fi
+    ;;
+
+  # --- VPN (WireGuard) ------------------------------------------------------
+  vpn-up)
+    # vpn-up <uplink|ap> <profile> <killswitch 0|1> <carrier-iface> [restart-dns]
+    vpn_up "${1:-}" "${2:-}" "${3:-}" "${4:-}" || exit 1
+    if [[ "${5:-}" == restart-dns ]]; then systemctl try-restart onryo-dnsmasq 2>/dev/null || true; fi
+    ;;
+
+  vpn-down)
+    # vpn-down <uplink|ap|all>
+    case "${1:-}" in
+      uplink|ap) log "vpn-down ${1}"; vpn_down "$1" ;;
+      all)       log "vpn-down all"; vpn_down uplink; vpn_down ap ;;
+      *)         log "DENIED: vpn-down ${1:-}"; exit 1 ;;
+    esac
+    if [[ "${2:-}" == restart-dns ]]; then systemctl try-restart onryo-dnsmasq 2>/dev/null || true; fi
+    ;;
+
+  vpn-status)
+    echo "wg=$(command -v wg >/dev/null 2>&1 && echo yes || echo no)"
+    for W in uplink ap; do
+      ST=$(vpn_state "$W"); IF=$(vpn_if "$W")
+      [[ -f "$ST" ]] || { echo "$W.active=0"; continue; }
+      echo "$W.active=1"
+      echo "$W.profile=$(vst "$ST" profile)"
+      echo "$W.carrier=$(vst "$ST" carrier)"
+      echo "$W.killswitch=$(vst "$ST" killswitch)"
+      echo "$W.subnet=$(vst "$ST" subnet)"
+      echo "$W.status=$(vst "$ST" status)"
+      if [[ -d "/sys/class/net/$IF" ]]; then
+        echo "$W.iface_up=1"
+        echo "$W.handshake=$( { wg show "$IF" latest-handshakes 2>/dev/null | awk 'NR==1{print $2}'; } || true )"
+        echo "$W.transfer=$( { wg show "$IF" transfer 2>/dev/null | awk 'NR==1{print $2" "$3}'; } || true )"
+        echo "$W.endpoint=$( { wg show "$IF" endpoints 2>/dev/null | awk 'NR==1{print $2}'; } || true )"
+      else
+        echo "$W.iface_up=0"
+      fi
+    done
     ;;
 
   # --- uninstall -----------------------------------------------------------

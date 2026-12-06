@@ -1,0 +1,14 @@
+[Unit]
+Description=Onryo management access point DHCP (dnsmasq, DHCP only - no DNS, no gateway)
+Documentation=man:dnsmasq(8)
+After=onryo-mgmt-hostapd.service
+PartOf=onryo-netmgr.service
+
+[Service]
+Type=simple
+# port=0 in the config: no DNS service, so it never fights the main AP's dnsmasq or systemd-resolved.
+ExecStart=/usr/sbin/dnsmasq --keep-in-foreground --conf-file=/etc/onryo/dnsmasq-mgmt.conf --pid-file=/run/onryo-mgmt-dnsmasq.pid
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal

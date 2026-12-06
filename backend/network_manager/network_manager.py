@@ -20,7 +20,7 @@ WIFI_FILE  = os.environ.get("ONRYO_WIFI_FILE",  "/etc/onryo/wifi-networks.json")
 NAMES_FILE = os.environ.get("ONRYO_NET_NAMES",  "/etc/onryo/network-names.json")
 HELPER_BIN = os.environ.get("ONRYO_HELPER",     "/opt/onryo/backend/privileged_helper/helper.sh")
 
-VALID_ROLES = {"uplink", "client", "ap", "pentest", "unassigned"}
+VALID_ROLES = {"uplink", "client", "ap", "mgmt", "pentest", "unassigned"}
 
 
 # ---------------------------------------------------------------------------
@@ -391,6 +391,10 @@ def list_adapters() -> list[dict]:
 def set_role(mac: str, role: str) -> None:
     if role not in VALID_ROLES:
         raise ValueError(f"Invalid role '{role}'. Must be one of {VALID_ROLES}")
+    if role == "mgmt":
+        iface = _mac_iface(mac)
+        if iface and not is_wireless(iface):
+            raise ValueError("The management AP role needs a Wi-Fi adapter (an access point cannot run on ethernet).")
     roles = load_roles()
     # Uplink protection: warn caller if they're re-assigning the current uplink
     for k, v in roles.items():

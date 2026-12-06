@@ -1,0 +1,16 @@
+[Unit]
+Description=Onryo management access point (hostapd, hidden, host-only)
+Documentation=man:hostapd(8)
+# No After=onryo-netmgr.service on purpose (see onryo-hostapd.service: ordering deadlock).
+PartOf=onryo-netmgr.service
+
+[Service]
+Type=simple
+ExecStart=/usr/sbin/hostapd /etc/onryo/hostapd-mgmt.conf
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+
+# Started/stopped on demand by onryo-netmgr / the privileged helper / the web GUI, so there is
+# deliberately no [Install] section.

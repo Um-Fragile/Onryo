@@ -51,6 +51,10 @@ AP_UNITS = [
     ("onryo-hostapd.service", "access point (hostapd)", "daemon"),
     ("onryo-dnsmasq.service", "AP DHCP/DNS (dnsmasq)",  "daemon"),
 ]
+MGMT_UNITS = [
+    ("onryo-mgmt-hostapd.service", "management AP (hostapd)",       "daemon"),
+    ("onryo-mgmt-dnsmasq.service", "management AP DHCP (dnsmasq)",  "daemon"),
+]
 
 USE_COLOR = sys.stdout.isatty()
 
@@ -318,7 +322,7 @@ def status():
             continue
         if not iface:
             line(BAD, f"{role:<8} {mac}  adapter not present (unplugged / driver missing?)")
-            if role in ("ap", "uplink"):
+            if role in ("ap", "uplink", "mgmt"):
                 problems.append(f"{role} adapter {mac} is not present")
             continue
         oper, ips, wireless = iface_state(iface)
@@ -384,8 +388,69 @@ def status():
              + ("" if cap.strip() == "active" else "   (files: /var/lib/onryo-captures)"))
     print()
 
+    # ---- VPN (WireGuard, optional) ----
+    print(c("VPN", "1"))
+    try:
+        vcfg = json.loads((ETC / "vpn.json").read_text())
+    except Exception:
+        vcfg = {}
+    if not (vcfg.get("uplink_enabled") or vcfg.get("ap_enabled")):
+        line(OK, "disabled (enable it under Network > VPN)")
+    for which, key, label in (("uplink", "uplink_enabled", "uplink"), ("ap", "ap_enabled", "AP clients")):
+        if not vcfg.get(key):
+            continue
+        vst = {}
+        try:
+            vst = dict(l.split("=", 1) for l in pathlib.Path(f"/run/onryo-vpn-{which}.state").read_text().splitlines() if "=" in l)
+        except OSError:
+            pass
+        ifn = "onryo-vpn0" if which == "uplink" else "onryo-vpn1"
+        if vst.get("status") == "up" and pathlib.Path("/sys/class/net", ifn).exists():
+            line(OK, f"{label}: tunnel up, profile '{vst.get('profile')}'" + (" (kill switch on)" if vst.get("killswitch") == "1" else ""))
+        elif vst:
+            line(BAD, f"{label}: tunnel DOWN" + (" - traffic is blocked by the kill switch" if vst.get("killswitch") == "1" else "") + "  (see /var/log/onryo/helper.log)")
+        elif which == "uplink":
+            line(WARN, "uplink: enabled, but no tunnel (the adapter carrying the default route has no VPN profile, or the API is not running)")
+        else:
+            line(WARN, "AP clients: enabled, but no tunnel (the AP is not running, or it failed - see the helper log)")
+    print()
+
+    # ---- management AP (role 'mgmt': hidden, host-only, no internet) ----
+    mgmt_iface = next((i for _, r, i in ad if r == "mgmt" and i), None)
+    if any(r == "mgmt" for _, r, _ in ad):
+        print(c("Management AP (host-only, no internet)", "1"))
+        if not mgmt_iface:
+            line(WARN, "an adapter has the 'mgmt' role but is not present")
+        else:
+            try:
+                mcfg = json.loads((ETC / "mgmt-ap.json").read_text())
+            except Exception:
+                mcfg = {}
+            for u, d, _ in MGMT_UNITS:
+                i = unit_info(u)
+                good = i.get("ActiveState") == "active"
+                line(OK if good else BAD, f"{u:<28} {i.get('ActiveState')}/{i.get('SubState')}  - {d}")
+                if not good:
+                    problems.append(f"{u} is {i.get('ActiveState')}")
+            minfo = iw_info(mgmt_iface)
+            line(OK if minfo["type"] == "AP" else BAD,
+                 f"{mgmt_iface}: mode={minfo['type']} channel={minfo['channel'] or '-'}  "
+                 f"(configured ssid: {mcfg.get('ssid', 'OnryoMgmt')}, {'HIDDEN' if mcfg.get('hidden', True) else 'broadcast'})")
+            if minfo["type"] != "AP":
+                problems.append(f"management AP interface {mgmt_iface} is not in AP mode")
+            if os.geteuid() == 0:
+                rc, _, _ = run("iptables", "-w", "-S", "ONRYO-MFWD")
+                line(OK if rc == 0 else BAD, "firewall (host-only, no forwarding): " + ("rules present" if rc == 0 else "rules MISSING"))
+                if rc != 0:
+                    problems.append("management AP firewall rules are missing")
+            else:
+                line(OK, "firewall: run with sudo to check")
+            _, msta, _ = run("iw", "dev", mgmt_iface, "station", "dump")
+            line(OK, f"connected clients: {len(re.findall(r'^Station ', msta, re.M))}")
+        print()
+
     # ---- access point ----
-    print(c("Access point (management AP)", "1"))
+    print(c("Access point (OnryoAP)", "1"))
     if not ap_iface:
         line(WARN, "no adapter has the 'ap' role (or it is not present)")
     else:
@@ -551,10 +616,14 @@ def stop():
     order += ["onryo-input-guard.service", "onryo-core.service", "onryo-scan.timer",
               "onryo-scan.service", "onryo-netmgr.service",
               "onryo-dnsmasq.service", "onryo-hostapd.service",
+              "onryo-mgmt-dnsmasq.service", "onryo-mgmt-hostapd.service",
               "onryo-megacmd.service"]
     failed = 0
     # release the pentest adapter + stop a running recording
     for h in ("/opt/onryo/backend/privileged_helper/helper.sh",):
+        if (os.path.exists("/run/onryo-vpn-uplink.state") or os.path.exists("/run/onryo-vpn-ap.state")) and os.path.exists(h):
+            rc, _, _ = run(h, "vpn-down", "all", timeout=60)
+            print(f"  [{OK if rc == 0 else BAD}] VPN tunnels down")
         if os.path.exists("/run/onryo-pt.state") and os.path.exists(h):
             rc, _, _ = run(h, "pentest-down", timeout=60)
             print(f"  [{OK if rc == 0 else BAD}] pentest down")

@@ -1,11 +1,11 @@
 #!/bin/bash
 # Onryo network manager – boot-time network setup.
 # Reads /etc/onryo/network-roles.json and /etc/onryo/wifi-networks.json,
-# assigns roles, and brings up the management AP, uplink, and client
+# assigns roles, and brings up the access point (OnryoAP), the optional management AP, uplink, and client
 # connections.
 #
 # IMPORTANT ordering/behavior guarantees:
-#   1. The management AP (role "ap") is always created and started if an
+#   1. The access point (role "ap", the OnryoAP) is always created and started if an
 #      adapter is assigned that role, REGARDLESS of whether the uplink is
 #      connected. The AP must never be gated on uplink status.
 #   2. The uplink (role "uplink") can be either wired (ethernet) or
@@ -35,23 +35,23 @@ WIFI_FILE="/etc/onryo/wifi-networks.json"
 # to NetworkManager.
 if [[ "${1:-}" == "stop" ]]; then
   log "Stopping Onryo AP daemons"
-  systemctl stop onryo-dnsmasq.service onryo-hostapd.service 2>&1 | tee -a "$LOG" || true
+  systemctl stop onryo-dnsmasq.service onryo-hostapd.service onryo-mgmt-dnsmasq.service onryo-mgmt-hostapd.service 2>&1 | tee -a "$LOG" || true
   # remove the AP's internet-sharing (NAT) rules; netmgr re-adds them when it starts the AP
   for H in /opt/onryo/backend/privileged_helper/helper.sh "$(dirname "$0")/../privileged_helper/helper.sh"; do
-    [[ -x "$H" ]] && { "$H" ap-share off 2>&1 | tee -a "$LOG" || true; break; }
+    [[ -x "$H" ]] && { "$H" ap-share off 2>&1 | tee -a "$LOG" || true; "$H" vpn-down all 2>&1 | tee -a "$LOG" || true; "$H" mgmt-fw off 2>&1 | tee -a "$LOG" || true; break; }
   done
   if [[ -f "$ROLES_FILE" ]]; then
     python3 - <<'PYSTOP' 2>&1 | tee -a "$LOG" || true
 import json, pathlib, subprocess
 roles = json.load(open("/etc/onryo/network-roles.json"))
 for mac, role in roles.items():
-    if role != "ap":
+    if role not in ("ap", "mgmt"):
         continue
     for p in pathlib.Path("/sys/class/net").iterdir():
         try:
             if (p / "address").read_text().strip() == mac:
                 subprocess.run(["ip", "addr", "flush", "dev", p.name])
-                print(f"[netmgr] released AP address on {p.name}")
+                print(f"[netmgr] released {role} AP address on {p.name}")
         except Exception:
             pass
 PYSTOP
@@ -126,9 +126,10 @@ uplink_iface  = None
 client_iface  = None
 ap_iface      = None
 pentest_iface = None
+mgmt_iface    = None
 
 for mac, role in roles.items():
-    if role not in ("uplink", "client", "ap", "pentest"):
+    if role not in ("uplink", "client", "ap", "mgmt", "pentest"):
         continue            # 'unassigned' and stray keys such as "comment"
     iface = wait_iface(mac)
     if not iface:
@@ -138,10 +139,11 @@ for mac, role in roles.items():
     if role == "uplink":  uplink_iface  = iface
     if role == "client":  client_iface  = iface
     if role == "ap":      ap_iface      = iface
+    if role == "mgmt":    mgmt_iface    = iface
     if role == "pentest": pentest_iface = iface
 
 # ---------------------------------------------------------------------
-# 1. Management / bridge AP – ALWAYS created and started if an "ap"
+# 1. The OnryoAP (role "ap") – ALWAYS created and started if an "ap"
 #    adapter is assigned, independent of uplink connectivity. This must
 #    run first and must not be short-circuited by failures elsewhere.
 # ---------------------------------------------------------------------
@@ -168,18 +170,38 @@ if ap_iface:
 
         run("rfkill", "unblock", "wifi")
         run("nmcli", "device", "set", ap_iface, "managed", "no")
-        print(f"[netmgr] Starting management AP on {ap_iface} (regardless of uplink status)")
+        print(f"[netmgr] Starting the access point on {ap_iface} (regardless of uplink status)")
         ok, msg = ap_mgr.start()
         if ok:
-            print(f"[netmgr] Management AP started on {ap_iface}: {msg}")
+            print(f"[netmgr] Access point started on {ap_iface}: {msg}")
         else:
-            print(f"[netmgr] ERROR: Management AP failed to start on {ap_iface}: {msg}")
-            FAILED.append("management AP")
+            print(f"[netmgr] ERROR: access point failed to start on {ap_iface}: {msg}")
+            FAILED.append("access point")
     except Exception as exc:
-        print(f"[netmgr] ERROR: Exception while starting management AP: {exc}")
-        FAILED.append("management AP")
+        print(f"[netmgr] ERROR: Exception while starting the access point: {exc}")
+        FAILED.append("access point")
 else:
-    print("[netmgr] No adapter assigned the 'ap' role – skipping management AP")
+    print("[netmgr] No adapter assigned the 'ap' role – skipping the access point")
+
+# ---------------------------------------------------------------------
+# 1b. Management AP (role "mgmt"): hidden, host-only access point with no internet. Started
+#     if an adapter has the role; independent of the uplink and of the main AP.
+# ---------------------------------------------------------------------
+if mgmt_iface:
+    try:
+        from mgmt_ap import mgmt_ap
+        run("rfkill", "unblock", "wifi")
+        run("nmcli", "device", "set", mgmt_iface, "managed", "no")
+        print(f"[netmgr] Starting management AP on {mgmt_iface}")
+        ok, msg = mgmt_ap.start()
+        if ok:
+            print(f"[netmgr] Management AP started on {mgmt_iface}: {msg}")
+        else:
+            print(f"[netmgr] ERROR: management AP failed to start on {mgmt_iface}: {msg}")
+            FAILED.append("management AP (mgmt role)")
+    except Exception as exc:
+        print(f"[netmgr] ERROR: Exception while starting the management AP: {exc}")
+        FAILED.append("management AP (mgmt role)")
 
 # ---------------------------------------------------------------------
 # 2. Wireless connections. Both "uplink" and "client" roles can be a
@@ -277,6 +299,15 @@ for role_name, iface in wireless_candidates:
         if not connected:
             print(f"[netmgr] ({role_name}) Could not connect {iface} to any saved network")
             FAILED.append(f"{role_name} wifi")
+
+# Optional VPN on the uplink (off unless enabled in the web GUI; the API watchdog keeps it matched later)
+try:
+    from vpn_manager import vpn_manager as _vpn
+    if _vpn.load_config().get("uplink_enabled"):
+        _ok, _msg = _vpn.reconcile_uplink()
+        print(f"[netmgr] uplink VPN: {_msg}")
+except Exception as exc:
+    print(f"[netmgr] WARN: uplink VPN skipped: {exc}")
 
 # Re-create bridges saved from the web GUI (by MAC) now that the AP is up.
 try:

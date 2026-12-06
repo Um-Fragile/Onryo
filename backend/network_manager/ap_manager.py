@@ -155,6 +155,8 @@ def render_hostapd_conf(
     ieee80211ac: bool = True,   # enable VHT on 5 GHz when True
     bridge:     str | None = None,
     country:    str   = "US",
+    hidden:     bool  = False,  # do not broadcast the SSID (clients must type it in)
+    isolate:    bool  = False,  # ap_isolate: clients cannot talk to each other
 ) -> str:
     """
     Render a hostapd.conf appropriate for the given band and channel.
@@ -185,7 +187,8 @@ def render_hostapd_conf(
         f"ht_capab={ht_cap}",
         f"macaddr_acl=0",
         f"auth_algs=1",
-        f"ignore_broadcast_ssid=0",
+        f"ignore_broadcast_ssid={1 if hidden else 0}",
+        "ap_isolate=1" if isolate else "",
         f"wpa=2",
         f"wpa_passphrase={password}",
         f"wpa_key_mgmt=WPA-PSK",
@@ -395,6 +398,10 @@ def render_dnsmasq_conf(
     dns_domain:  str = "",
     dhcp_enabled: bool = True,
     reservations: list[dict] | None = None,
+    upstream_source: str = "",
+    dns_enabled: bool = True,       # False (management AP): DHCP only, no DNS server, no upstream
+    send_gateway: bool = True,      # False: hand out no default router
+    leasefile: str = "/var/lib/misc/dnsmasq.leases",
 ) -> str:
     servers = dns_servers or [dns_server]
     lines = [
@@ -402,22 +409,27 @@ def render_dnsmasq_conf(
         "except-interface=lo",
         "bind-interfaces",
         "no-resolv",
-        "dhcp-leasefile=/var/lib/misc/dnsmasq.leases",
+        f"dhcp-leasefile={leasefile}",
         "domain-needed",
         "bogus-priv",
         "log-dhcp",                      # DISCOVER/OFFER/REQUEST/ACK lines in the journal (onryo -diag shows them)
     ]
-    lines += [f"server={s}" for s in servers]
+    # upstream_source (AP VPN on): send the forwarded queries FROM the AP address, so the policy rule
+    # for the AP subnet carries them through the VPN tunnel instead of out the uplink
+    if dns_enabled:
+        lines += [f"server={s}@{upstream_source}" if upstream_source else f"server={s}" for s in servers]
+    else:
+        lines.append("port=0")              # no DNS service at all (DHCP only)
     if dns_domain:
         lines += [f"domain={dns_domain}", f"local=/{dns_domain}/", "expand-hosts"]
     if dhcp_enabled:
         lines += [
             "dhcp-authoritative",
             f"dhcp-range={dhcp_start},{dhcp_end},{dhcp_mask},{dhcp_lease}",
-            f"dhcp-option=3,{router_ip}",
+            f"dhcp-option=3,{router_ip}" if send_gateway else "dhcp-option=3",
             # relay: the clients ask the AP (dnsmasq forwards, works with private/loopback upstreams
             # and with AP client isolation); direct: they are told the upstream servers themselves
-            f"dhcp-option=6,{router_ip if dns_mode == 'relay' else ','.join(servers)}",
+            f"dhcp-option=6,{router_ip if dns_mode == 'relay' else ','.join(servers)}" if dns_enabled else "dhcp-option=6",
         ]
         for r in (reservations or []):
             lines.append(f"dhcp-host={r['mac']},{r['ip']}" + (f",{r['hostname']}" if r.get("hostname") else ""))
@@ -677,6 +689,7 @@ class APManager:
             if not ok:
                 return False, f"ap-start-daemons failed: {msg}"
             note += self._apply_sharing(iface, cfg)
+            note += self._apply_vpn(iface)
             if cfg.get("channel_hop"):
                 hop_list     = cfg.get("channel_hop_list") or self._default_hop_list(cfg.get("band", "bg"))
                 hop_interval = int(cfg.get("channel_hop_interval", 30))
@@ -750,6 +763,27 @@ class APManager:
                     + ", clients " + ("isolated from the server/LAN" if isolate else "NOT isolated"))
         logger.warning("AP firewall could not be applied: %s", msg)
         return " (WARNING: AP firewall failed: " + ((msg.strip().splitlines() or ["?"])[-1]) + ")"
+
+    def _apply_vpn(self, iface: str, restart_dns: bool = False) -> str:
+        """AP clients' VPN (only their forwarded traffic; never the server's own or the AP address).
+        Never fails the AP: returns a note for the status message."""
+        try:
+            from vpn_manager import vpn_manager
+            ok, msg = vpn_manager.apply_ap(iface, restart_dns=restart_dns)
+        except Exception as exc:                  # noqa: BLE001
+            logger.warning("AP VPN could not be applied: %s", exc)
+            return f" (WARNING: AP VPN failed: {exc})"
+        if not ok:
+            return " (WARNING: AP VPN failed: " + ((msg.strip().splitlines() or ["?"])[-1]) + ")"
+        return (" + " + msg) if msg else ""
+
+    def apply_vpn(self) -> tuple[bool, str]:
+        """Re-apply the AP VPN setting to a RUNNING AP (settings saved in the GUI). dnsmasq's config is
+        rewritten first because its upstream-source binding depends on the setting."""
+        iface = self._iface()
+        write_configs(iface, self.get_config())
+        note = self._apply_vpn(iface, restart_dns=True)
+        return ("WARNING" not in note), note.strip(" +")
 
     def apply_sharing(self) -> tuple[bool, str]:
         """Re-apply the share_internet setting to a running AP (called when it is toggled
@@ -844,6 +878,16 @@ class APManager:
 # Low-level write_configs (used by APManager.start and helper.sh)
 # ---------------------------------------------------------------------------
 
+def _ap_vpn_profile() -> str:
+    """Profile for the AP clients' VPN ('' = off). Imported lazily; never fails the AP."""
+    try:
+        from vpn_manager import vpn_manager
+        return vpn_manager.ap_vpn_profile()
+    except Exception as exc:                      # noqa: BLE001
+        logger.warning("AP VPN setting unreadable (%s) - treating it as off", exc)
+        return ""
+
+
 def write_configs(iface: str, cfg: dict) -> None:
     ssid        = cfg.get("ssid", "OnryoAP")
     password    = cfg.get("password", "onryo1234")
@@ -875,5 +919,6 @@ def write_configs(iface: str, cfg: dict) -> None:
         dns_domain   = net["dns_domain"],
         dhcp_enabled = net["dhcp_enabled"],
         reservations = net["dhcp_reservations"],
+        upstream_source = net["ap_ip"] if _ap_vpn_profile() else "",
     )
     _write_private(_DNSMASQ_CONF, dnsmasq_conf)

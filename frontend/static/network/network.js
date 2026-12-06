@@ -96,7 +96,9 @@ const ROLE_INFO = {
   client:     {label: 'client - 2nd Wi-Fi link',
                desc: "A second Wi-Fi adapter that JOINS a saved Wi-Fi network as a normal station (like a phone does). It does not broadcast anything. Use it for a backup/extra internet link or to reach another network. Uses the same saved-networks list as the uplink."},
   ap:         {label: 'ap - broadcasts the Onryo Wi-Fi',
-               desc: "The adapter that CREATES the Onryo access point (SSID, password and channel are under 'Access point' below). Devices connect to it, get an IP from this server and (if enabled) internet via the uplink. Needs a driver that supports AP mode."},
+               desc: "The adapter that CREATES the Onryo access point, 'OnryoAP' (SSID, password and channel are under 'Access Point' below). Devices connect to it, get an IP from this server and (if enabled) internet via the uplink. Needs a driver that supports AP mode."},
+  mgmt:       {label: 'mgmt - management AP (host only)',
+               desc: "An OPTIONAL second Wi-Fi access point used only to manage this server (web GUI and SSH). Hidden by default, no internet, no route to your LAN, and no VPN: its clients can reach this host and nothing else. It is the 'Management AP' tab. Needs a Wi-Fi adapter that supports AP mode."},
   pentest:    {label: 'pentest',
                desc: "Reserved for the Pentest page: the adapter is put in passive monitor mode with every uplink function stripped. NetworkManager leaves it alone. Switch it on under Pentest in the sidebar."},
   unassigned: {label: 'unassigned - not used',
@@ -123,7 +125,7 @@ async function loadAdapters() {
       <td>${a.state}</td>
       <td>
         <select onchange="setRole('${a.mac}', this.value)" style="background:var(--input-bg);color:var(--text);border:1px solid var(--border);border-radius:4px;padding:2px 4px;">
-          ${['uplink','client','ap','pentest','unassigned'].map(r =>
+          ${['uplink','client','ap','mgmt','pentest','unassigned'].map(r =>
             `<option value="${r}" title="${ROLE_INFO[r].desc.replace(/"/g,'&quot;')}" ${a.role===r?'selected':''}>${ROLE_INFO[r].label}</option>`
           ).join('')}
         </select>
@@ -284,6 +286,8 @@ async function renderNetwork() {
       <button class="subtab" id="subtab-adapters" onclick="showNetTab('adapters')">Adapters &amp; Wi-Fi</button>
       <button class="subtab" id="subtab-ap"       onclick="showNetTab('ap')">Access Point</button>
       <button class="subtab" id="subtab-apnet"    onclick="showNetTab('apnet')">AP Network (IP, DHCP, DNS, firewall)</button>
+      <button class="subtab" id="subtab-mgmt"     onclick="showNetTab('mgmt')">Management AP</button>
+      <button class="subtab" id="subtab-vpn"      onclick="showNetTab('vpn')">VPN</button>
     </div>`);
   container.insertAdjacentHTML('beforeend', `
     <div id="net-ap-tab" hidden>
@@ -301,18 +305,23 @@ async function renderNetwork() {
         <button class="btn btn-ghost" style="margin-top:.5rem" onclick="loadAPClients()">Refresh Clients</button>
       </div>
     </div>
-    <div id="net-apnet-tab" hidden>Loading…</div>`);
+    <div id="net-apnet-tab" hidden>Loading…</div>
+    <div id="net-mgmt-tab" hidden>Loading…</div>
+    <div id="net-vpn-tab" hidden>Loading…</div>`);
   await Promise.all([loadAPConfig(), loadAPClients()]);
-  showNetTab(['adapters', 'ap', 'apnet'].includes(window._netTab) ? window._netTab : 'adapters');
+  showNetTab(['adapters', 'ap', 'apnet', 'mgmt', 'vpn'].includes(window._netTab) ? window._netTab : 'adapters');
 }
 
 function showNetTab(name) {
   window._netTab = name;
-  for (const t of ['adapters', 'ap', 'apnet']) {
+  for (const t of ['adapters', 'ap', 'apnet', 'mgmt', 'vpn']) {
     document.getElementById(`net-${t}-tab`)?.toggleAttribute('hidden', t !== name);
     document.getElementById(`subtab-${t}`)?.classList.toggle('active', t === name);
   }
   if (name === 'apnet') loadAPNetwork();
+  if (name === 'vpn') loadVPN();
+  if (name === 'mgmt') loadMgmtAP();
+  else { clearInterval(window._mgmtTimer); }
 }
 
 /* ============================================================
@@ -743,4 +752,324 @@ async function loadAPClients() {
   } catch (_) {
     el.innerHTML = '<p style="color:var(--text-muted)">Client list unavailable.</p>';
   }
+}
+
+
+/* ============================================================
+   VPN tab (WireGuard): per-uplink-adapter tunnel + optional tunnel for the AP's clients
+   ============================================================ */
+let _vpnData = null;
+let _vpnTimer = null;
+
+function vpnErr(data, res) {
+  const d = data && data.detail;
+  if (Array.isArray(d)) return d.map(e => `${(e.loc || []).slice(1).join('.')}: ${e.msg}`).join('; ');
+  return d || (res && res.statusText) || 'request failed';
+}
+function vpnBytes(n) {
+  if (n == null) return '?';
+  const u = ['B', 'KB', 'MB', 'GB', 'TB']; let i = 0;
+  while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(i ? 1 : 0)} ${u[i]}`;
+}
+
+async function loadVPN() {
+  const el = document.getElementById('net-vpn-tab');
+  if (!el) return;
+  try {
+    const res = await fetch('/api/vpn');
+    if (!res.ok) throw new Error(vpnErr(await res.json().catch(() => ({})), res));
+    _vpnData = await res.json();
+    renderVPN(_vpnData);
+  } catch (err) {
+    el.innerHTML = `<p style="color:var(--danger)">Failed to load VPN settings: ${apnetEsc(err.message)}</p>`;
+  }
+  clearInterval(_vpnTimer);
+  _vpnTimer = setInterval(vpnRefreshStatus, 6000);
+}
+
+function vpnStatusLine(st, name) {
+  const w = st && st[name];
+  if (!w || !w.active) return '<span style="color:var(--text-muted)">not running</span>';
+  const bits = [];
+  if (w.state === 'blocked' || !w.iface_up) bits.push(`<span style="color:var(--danger)">tunnel DOWN${w.killswitch ? ' - traffic is blocked by the kill switch' : ''}</span>`);
+  else if (w.connected) bits.push(`<span style="color:var(--success)">connected</span> (last handshake ${w.handshake_age}s ago)`);
+  else bits.push(`<span style="color:var(--warning, #d9a400)">up, no handshake yet</span>${w.handshake_age != null ? ` (last ${w.handshake_age}s ago)` : ''}`);
+  bits.push(`profile <b>${apnetEsc(w.profile)}</b>`);
+  if (name === 'uplink' && w.carrier) bits.push(`over ${apnetEsc(w.carrier)}`);
+  if (w.endpoint) bits.push(`server ${apnetEsc(w.endpoint)}`);
+  if (w.rx != null) bits.push(`&darr; ${vpnBytes(w.rx)} &uarr; ${vpnBytes(w.tx)}`);
+  return bits.join(' &middot; ');
+}
+
+async function vpnRefreshStatus() {
+  // only the status lines are refreshed: re-rendering the form would wipe half-typed fields
+  const el = document.getElementById('net-vpn-tab');
+  if (!el || document.hidden || el.hasAttribute('hidden') || !document.getElementById('vpn-st-uplink')) { clearInterval(_vpnTimer); return; }
+  try {
+    const d = await fetch('/api/vpn').then(r => r.json());
+    _vpnData = d;
+    document.getElementById('vpn-st-uplink').innerHTML = vpnStatusLine(d.status, 'uplink');
+    document.getElementById('vpn-st-ap').innerHTML = vpnStatusLine(d.status, 'ap');
+    document.getElementById('vpn-carrier').textContent = d.status.carrier || 'none';
+  } catch (e) { /* keep the last values */ }
+}
+
+function renderVPN(d) {
+  const el = document.getElementById('net-vpn-tab');
+  const c = d.config, profiles = d.profiles || [], st = d.status || {};
+  const field = (label, inner, help) => `<div class="form-group"><label class="form-label">${label}</label>${inner}${help ? `<small style="color:var(--text-muted);display:block;margin-top:.25rem">${help}</small>` : ''}</div>`;
+  const toggle = (id, on) => `<label class="toggle-switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''} /><span class="toggle-slider"></span></label>`;
+  const validProfiles = profiles.filter(p => p.valid);
+  const profOpts = (sel, onlyFull) => `<option value="">- no VPN -</option>` + validProfiles
+    .filter(p => !onlyFull || p.full_tunnel)
+    .map(p => `<option value="${apnetEsc(p.name)}" ${p.name === sel ? 'selected' : ''}>${apnetEsc(p.name)}${p.full_tunnel ? '' : ' (split tunnel)'}</option>`).join('');
+  const rows = (d.adapters || []).map(a => `
+    <tr><td>${apnetEsc(a.friendly_name)} <span style="color:var(--text-muted)">(${apnetEsc(a.name)})</span></td>
+      <td>${apnetEsc(a.role)}</td><td>${a.type === 'wireless' ? 'Wi-Fi' : 'Ethernet'}</td>
+      <td><select class="form-input vpn-uplink-sel" data-mac="${apnetEsc(a.mac)}" style="min-width:12rem">${profOpts(c.uplinks[a.mac] || '', false)}</select></td></tr>`).join('');
+  const prows = profiles.map(p => `
+    <tr><td><b>${apnetEsc(p.name)}</b>${p.in_use ? ' <span style="color:var(--text-muted)">(in use)</span>' : ''}</td>
+      <td>${p.valid ? apnetEsc(p.endpoint) : `<span style="color:var(--danger)">${apnetEsc(p.error)}</span>`}</td>
+      <td>${p.valid ? (p.full_tunnel ? 'all traffic' : 'split: ' + apnetEsc((p.allowed || []).join(', '))) : ''}</td>
+      <td><button class="btn btn-ghost" onclick="vpnDeleteProfile('${apnetEsc(p.name)}')">Delete</button></td></tr>`).join('');
+  el.innerHTML = `
+    <p style="color:var(--text-muted);max-width:62rem">Send traffic through a <b>WireGuard</b> VPN. Everything here is <b>off</b> until you switch it on.
+      You can use it on the <b>uplink</b> (the internet connection of an <i>uplink</i> or <i>client</i> adapter) and, separately, for
+      the <b>clients of the Access Point</b>. It is never applied to the pentest adapter, and the AP's VPN only moves its clients' internet traffic -
+      this server's own address on the AP, its web GUI and SSH access are not routed through it.</p>
+    ${st.helper_ok === false ? `<p style="color:var(--danger)">Could not read VPN status: ${apnetEsc(st.helper_error)}</p>` : ''}
+    ${st.wg_installed === false && st.helper_ok ? `<p style="color:var(--danger)"><b>WireGuard tools are not installed.</b> Run <code>sudo apt install wireguard-tools</code> on the server, then reload this page.</p>` : ''}
+
+    <h3 style="margin-top:1rem">VPN profiles</h3>
+    ${profiles.length ? `<table style="max-width:60rem"><thead><tr><th>Name</th><th>Server</th><th>Routes</th><th></th></tr></thead><tbody>${prows}</tbody></table>` : '<p style="color:var(--text-muted)">No profiles yet.</p>'}
+    <div style="margin-top:.5rem"><button class="btn btn-primary" onclick="document.getElementById('vpn-add').toggleAttribute('hidden')">+ Add profile</button></div>
+    <div id="vpn-add" hidden style="margin-top:.75rem;background:var(--card-bg);border:1px solid var(--border);border-radius:8px;padding:1.25rem;max-width:44rem">
+      ${field('Profile name', '<input id="vpn-new-name" class="form-input" placeholder="e.g. home-vpn" maxlength="32" />', 'Letters, digits, - and _.')}
+      ${field('WireGuard config', `<textarea id="vpn-new-conf" class="form-input" rows="10" spellcheck="false" style="font-family:monospace" placeholder="[Interface]&#10;PrivateKey = ...&#10;Address = 10.8.0.2/32&#10;DNS = 10.8.0.1&#10;&#10;[Peer]&#10;PublicKey = ...&#10;Endpoint = vpn.example.com:51820&#10;AllowedIPs = 0.0.0.0/0"></textarea>`,
+        'Paste the .conf your VPN provider or server gave you, or load the file: <input type="file" accept=".conf,text/plain" onchange="vpnLoadFile(this)" />')}
+      <p style="color:var(--warning, #d9a400);font-size:.85rem;margin:.25rem 0">The private key is sent to this server and stored root-readable only (never shown again). Over plain http on an untrusted network, add profiles only through an SSH tunnel or an HTTPS reverse proxy. Script hooks (PostUp etc.) are refused.</p>
+      <div style="display:flex;gap:.5rem"><button class="btn btn-ghost" onclick="document.getElementById('vpn-add').setAttribute('hidden','')">Cancel</button>
+        <button class="btn btn-primary" onclick="vpnAddProfile()">Save profile</button></div>
+    </div>
+
+    <h3 style="margin-top:1.5rem">Uplink VPN</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:1rem">
+      ${field('Use a VPN on the uplink', toggle('vpn-up-on', c.uplink_enabled), 'While an adapter below carries the default route, this server\'s internet traffic (and anything it forwards, AP clients included unless they have their own AP VPN) goes through its profile. An adapter with "no VPN" connects directly.')}
+      ${field('Kill switch', toggle('vpn-up-ks', c.uplink_killswitch), 'If the tunnel is down or fails to start, that traffic is blocked instead of going out unprotected. LAN access to this server (GUI, SSH) keeps working. Off = traffic falls back to the normal, unprotected route.')}
+    </div>
+    ${(d.adapters || []).length ? `<table style="max-width:52rem"><thead><tr><th>Adapter</th><th>Role</th><th>Type</th><th>VPN profile</th></tr></thead><tbody>${rows}</tbody></table>`
+      : '<p style="color:var(--text-muted)">No adapter has the <i>uplink</i> or <i>client</i> role yet (set roles on the Adapters &amp; Wi-Fi tab).</p>'}
+    <p style="font-size:.85rem;margin-top:.5rem">Carrying the default route now: <b id="vpn-carrier">${apnetEsc(st.carrier || 'none')}</b> &middot; <span id="vpn-st-uplink">${vpnStatusLine(st, 'uplink')}</span></p>
+    <p style="color:var(--text-muted);font-size:.8rem">AP and pentest adapters are not listed: a VPN cannot be set on them. The tunnel follows whichever listed adapter carries the default route (checked every few seconds).</p>
+
+    <h3 style="margin-top:1.5rem">Access Point clients</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:1rem">
+      ${field('Send AP clients through a VPN', toggle('vpn-ap-on', c.ap_enabled), 'Devices connected to the Onryo Wi-Fi get their internet through this profile (and their DNS queries too). Needs "Share internet" on the AP Network tab. Takes effect at once if the AP is running.')}
+      ${field('Profile', `<select id="vpn-ap-prof" class="form-input">${profOpts(c.ap_profile, true)}</select>`, 'Only profiles that send all traffic (AllowedIPs 0.0.0.0/0) can be used here.')}
+      ${field('Kill switch', toggle('vpn-ap-ks', c.ap_killswitch), 'Tunnel down = AP clients lose internet instead of leaking out the uplink unprotected.')}
+    </div>
+    <p style="font-size:.85rem">Status: <span id="vpn-st-ap">${vpnStatusLine(st, 'ap')}</span></p>
+
+    <div id="vpn-msg" style="margin-top:1rem"></div>
+    <div style="margin-top:1rem;display:flex;gap:.5rem;flex-wrap:wrap">
+      <button class="btn btn-primary" onclick="vpnSave()">Save &amp; apply</button>
+      <button class="btn btn-ghost" onclick="vpnReapply()" title="Tear the tunnels down and bring them up again">Re-apply</button>
+      <button class="btn btn-ghost" onclick="vpnRefreshStatus()">Refresh status</button>
+    </div>
+    <p style="color:var(--text-muted);font-size:.85rem;margin-top:.5rem">Applying can briefly interrupt connections going through the tunnel. Only WireGuard is supported (not OpenVPN).</p>`;
+}
+
+function vpnLoadFile(inp) {
+  const f = inp.files && inp.files[0];
+  if (!f) return;
+  const nm = document.getElementById('vpn-new-name');
+  if (nm && !nm.value) nm.value = f.name.replace(/\.conf$/i, '').replace(/[^A-Za-z0-9_-]/g, '-').slice(0, 32);
+  const r = new FileReader();
+  r.onload = () => { document.getElementById('vpn-new-conf').value = r.result; };
+  r.readAsText(f);
+}
+
+async function vpnPost(url, body, method = 'POST') {
+  const msg = document.getElementById('vpn-msg');
+  msg.innerHTML = '<span style="color:var(--text-muted)">Working…</span>';
+  try {
+    const res = await fetch(url, {method, headers: {'Content-Type': 'application/json'}, body: body ? JSON.stringify(body) : undefined});
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { msg.innerHTML = `<span style="color:var(--danger)">&#10060; ${apnetEsc(vpnErr(data, res))}</span>`; return null; }
+    msg.innerHTML = `<span style="color:var(--success)">&#10004; ${apnetEsc(data.message || 'Done.')}</span>`;
+    return data;
+  } catch (e) { msg.innerHTML = `<span style="color:var(--danger)">&#10060; ${apnetEsc(e.message)}</span>`; return null; }
+}
+
+async function vpnAddProfile() {
+  const name = document.getElementById('vpn-new-name').value.trim();
+  const config = document.getElementById('vpn-new-conf').value;
+  const data = await vpnPost('/api/vpn/profiles', {name, config});
+  if (data) { await loadVPN(); document.getElementById('vpn-msg').innerHTML = `<span style="color:var(--success)">&#10004; Profile '${apnetEsc(name)}' saved.</span>`; }
+}
+
+async function vpnDeleteProfile(name) {
+  if (!confirm(`Delete VPN profile '${name}'?`)) return;
+  const data = await vpnPost('/api/vpn/profiles/' + encodeURIComponent(name), null, 'DELETE');
+  if (data) { await loadVPN(); document.getElementById('vpn-msg').innerHTML = `<span style="color:var(--success)">&#10004; Profile '${apnetEsc(name)}' deleted.</span>`; }
+}
+
+async function vpnSave() {
+  const uplinks = {};
+  document.querySelectorAll('.vpn-uplink-sel').forEach(s => { if (s.value) uplinks[s.dataset.mac] = s.value; });
+  const body = {
+    uplink_enabled: document.getElementById('vpn-up-on').checked,
+    uplink_killswitch: document.getElementById('vpn-up-ks').checked,
+    uplinks,
+    ap_enabled: document.getElementById('vpn-ap-on').checked,
+    ap_profile: document.getElementById('vpn-ap-prof').value,
+    ap_killswitch: document.getElementById('vpn-ap-ks').checked,
+  };
+  if (body.uplink_enabled && body.uplink_killswitch && !(_vpnData && _vpnData.config.uplink_enabled) && !confirm('Applying an uplink VPN with the kill switch on blocks this server\'s internet traffic if the tunnel does not come up. Continue?')) return;
+  const data = await vpnPost('/api/vpn/config', body);
+  if (data) vpnRefreshStatus();
+}
+
+async function vpnReapply() {
+  const data = await vpnPost('/api/vpn/reapply');
+  if (data) vpnRefreshStatus();
+}
+
+
+/* ============================================================
+   Management AP tab: hidden, host-only access point (role "mgmt"); no internet, no VPN
+   ============================================================ */
+async function loadMgmtAP() {
+  const el = document.getElementById('net-mgmt-tab');
+  if (!el) return;
+  try {
+    const res = await fetch('/api/network/mgmt-ap');
+    if (!res.ok) throw new Error(vpnErr(await res.json().catch(() => ({})), res));
+    renderMgmtAP(await res.json());
+  } catch (err) {
+    el.innerHTML = `<p style="color:var(--danger)">Failed to load management AP settings: ${apnetEsc(err.message)}</p>`;
+  }
+  clearInterval(window._mgmtTimer);
+  window._mgmtTimer = setInterval(mgmtRefresh, 8000);
+}
+
+function mgmtStatusHtml(st) {
+  if (!st.role_assigned) return '<span style="color:var(--warning, #d9a400)">No adapter has the <b>mgmt</b> role yet: pick it in the Role column on the <a href="#" onclick="showNetTab(\'adapters\');return false">Adapters &amp; Wi-Fi</a> tab. Nothing runs until you do.</span>';
+  return st.running ? `<span style="color:var(--success)">&#9679; running</span> on ${apnetEsc(st.iface)}` : `<span style="color:var(--text-muted)">&#9679; stopped</span> (adapter ${apnetEsc(st.iface)})`;
+}
+
+function mgmtClientsHtml(list) {
+  return list.length ? `<table style="max-width:40rem"><thead><tr><th>Device</th><th>IP</th><th>MAC</th></tr></thead><tbody>${list.map(c => `<tr><td>${apnetEsc(c.hostname === '*' ? '(unnamed)' : c.hostname)}</td><td>${apnetEsc(c.ip)}</td><td><code>${apnetEsc(c.mac)}</code></td></tr>`).join('')}</tbody></table>` : '<span style="color:var(--text-muted)">No devices have received an address.</span>';
+}
+
+async function mgmtRefresh() {
+  const el = document.getElementById('net-mgmt-tab');
+  if (!el || document.hidden || el.hasAttribute('hidden') || !document.getElementById('mg-status')) { clearInterval(window._mgmtTimer); return; }
+  try {
+    const d = await fetch('/api/network/mgmt-ap').then(r => r.json());
+    document.getElementById('mg-status').innerHTML = mgmtStatusHtml(d.status);
+    document.getElementById('mg-clients').innerHTML = mgmtClientsHtml(d.clients || []);
+  } catch (e) { /* keep last values */ }
+}
+
+function renderMgmtAP(d) {
+  const el = document.getElementById('net-mgmt-tab');
+  const c = d.config;
+  const field = (label, inner, help) => `<div class="form-group"><label class="form-label">${label}</label>${inner}${help ? `<small style="color:var(--text-muted);display:block;margin-top:.25rem">${help}</small>` : ''}</div>`;
+  const toggle = (id, on) => `<label class="toggle-switch"><input type="checkbox" id="${id}" ${on ? 'checked' : ''} /><span class="toggle-slider"></span></label>`;
+  const inp = (id, v, extra = '') => `<input id="${id}" class="form-input" value="${apnetEsc(v)}" ${extra} />`;
+  el.innerHTML = `
+    <p style="color:var(--text-muted);max-width:62rem">An <b>optional</b> second access point used only to <b>manage this server</b> (web GUI and SSH), for when you do not want to use the uplink.
+      It is <b>hidden</b> by default, has <b>no internet</b> (nothing is forwarded or NATed, no DNS, no default router is handed out) and no VPN. Its clients can reach this host's web GUI and SSH
+      (each switchable below) and nothing else: not your LAN, not Docker, not the OnryoAP's clients. It needs a second Wi-Fi adapter with the <b>mgmt</b> role, and starts with Onryo when that role is set.</p>
+    <p>Status: <span id="mg-status">${mgmtStatusHtml(d.status)}</span></p>
+    <div style="display:flex;gap:.5rem;flex-wrap:wrap;margin:.5rem 0 1rem">
+      <button class="btn btn-success" onclick="mgmtAct('start')">Start</button>
+      <button class="btn btn-danger" onclick="mgmtAct('stop')">Stop</button>
+      <button class="btn btn-ghost" onclick="mgmtRegenPw()">&#128260; Regen Password</button>
+    </div>
+
+    <h3 style="margin-top:1rem">Wi-Fi</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(240px,1fr));gap:1rem">
+      ${field('SSID', inp('mg-ssid', c.ssid, 'maxlength="32"'))}
+      ${field('Password (WPA2)', `<div style="display:flex;gap:.25rem">${inp('mg-pw', c.password, 'type="password" autocomplete="off"')}<button class="btn btn-ghost" type="button" onclick="const i=document.getElementById('mg-pw');i.type=i.type==='password'?'text':'password'">&#128065;</button></div>`, '8-63 characters. Generated randomly the first time.')}
+      ${field('Hide the network name', toggle('mg-hidden', c.hidden), 'On: the SSID is not broadcast, so devices must be told the exact name and password to join it. Hiding the name is not security on its own: the password is.')}
+      ${field('Band', `<select id="mg-band" class="form-input"><option value="bg" ${c.band === 'bg' ? 'selected' : ''}>2.4 GHz</option><option value="a" ${c.band === 'a' ? 'selected' : ''}>5 GHz</option></select>`)}
+      ${field('Channel', inp('mg-channel', c.channel, 'type="number" min="1" max="165"'), 'Use a different channel from the OnryoAP if both run on the same band.')}
+      ${field('Width (MHz)', `<select id="mg-width" class="form-input">${[20, 40, 80].map(w => `<option ${c.width === w ? 'selected' : ''}>${w}</option>`).join('')}</select>`)}
+      ${field('Country', inp('mg-country', c.country, 'maxlength="2" style="max-width:5rem;text-transform:uppercase"'))}
+      ${field('Fall back to 2.4 GHz ch 6 if the radio settings fail', toggle('mg-fallback', c.ap_fallback))}
+    </div>
+
+    <h3 style="margin-top:1rem">Address &amp; DHCP</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(200px,1fr));gap:1rem">
+      ${field('Host address on this AP', inp('mg-ip', c.ap_ip), 'What management clients browse/ssh to. Must not overlap another network of this server (checked on save).')}
+      ${field('Prefix length', inp('mg-prefix', c.ap_prefix, 'type="number" min="16" max="29"'))}
+      ${field('DHCP pool start', inp('mg-start', c.dhcp_start))}
+      ${field('DHCP pool end', inp('mg-end', c.dhcp_end))}
+      ${field('Lease time', inp('mg-lease', c.dhcp_lease, 'style="max-width:8rem"'), 'e.g. 30m, 12h, 1d.')}
+    </div>
+
+    <h3 style="margin-top:1rem">What its clients may reach</h3>
+    <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(280px,1fr));gap:1rem">
+      ${field('Web GUI', toggle('mg-gui', c.allow_gui), 'Port 8080 on this host (login still required). It is plain HTTP, protected by the WPA2 link only.')}
+      ${field('SSH', toggle('mg-ssh', c.allow_ssh), '')}
+      ${field('SSH port', inp('mg-sshport', c.ssh_port, 'type="number" min="1" max="65535" style="max-width:8rem"'), 'Change it if sshd does not listen on 22.')}
+      ${field('Isolate clients from each other', toggle('mg-iso', c.client_isolation), 'Management devices cannot see one another, only the host.')}
+    </div>
+    <p style="color:var(--text-muted);font-size:.85rem">Always blocked: internet and LAN access (no forwarding or NAT), DNS, IPv6, and every other port on this host. The VPN feature never applies to this AP.</p>
+
+    <div id="mg-msg" style="margin-top:1rem"></div>
+    <div style="margin-top:1rem;display:flex;gap:.5rem;flex-wrap:wrap">
+      <button class="btn btn-primary" onclick="mgmtSave(false)">Save</button>
+      <button class="btn btn-success" onclick="mgmtSave(true)" title="Saves and restarts the management AP if it is running">Save &amp; apply (restarts it)</button>
+    </div>
+    <p style="color:var(--text-muted);font-size:.85rem;margin-top:.5rem">Applying restarts the management AP and disconnects anything managing the server over it, so reconnect afterwards (use the uplink or a keyboard if you change the address, SSID or password).</p>
+
+    <h3 style="margin-top:1.5rem">Connected devices</h3>
+    <div id="mg-clients">${mgmtClientsHtml(d.clients || [])}</div>`;
+}
+
+async function mgmtCall(url, body) {
+  const msg = document.getElementById('mg-msg');
+  msg.innerHTML = '<span style="color:var(--text-muted)">Working…</span>';
+  try {
+    const res = await fetch(url, {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body || {})});
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) { msg.innerHTML = `<span style="color:var(--danger)">&#10060; ${apnetEsc(vpnErr(data, res))}</span>`; return null; }
+    if (data.message) msg.innerHTML = `<span style="color:var(--success)">&#10004; ${apnetEsc(data.message)}</span>`;
+    return data;
+  } catch (e) { msg.innerHTML = `<span style="color:var(--danger)">&#10060; ${apnetEsc(e.message)}</span>`; return null; }
+}
+
+async function mgmtAct(what) {
+  if (what === 'stop' && !confirm('Stop the management AP? Anything managing the server over it will be disconnected.')) return;
+  const d = await mgmtCall('/api/network/mgmt-ap/' + what);
+  if (d) mgmtRefresh();
+}
+
+async function mgmtRegenPw() {
+  if (!confirm('Generate a new password? Devices using the old one are disconnected the next time the AP restarts.')) return;
+  const d = await mgmtCall('/api/network/mgmt-ap/regen-password');
+  if (d && d.password) {
+    document.getElementById('mg-pw').value = d.password;
+    document.getElementById('mg-msg').innerHTML = '<span style="color:var(--success)">&#10004; New password saved. Use Save &amp; apply to start using it on a running AP.</span>';
+  }
+}
+
+async function mgmtSave(apply) {
+  const v = id => document.getElementById(id).value.trim();
+  const num = (id) => { const n = parseInt(v(id), 10); return isNaN(n) ? v(id) : n; };   // keep text so the server can reject it
+  const body = {
+    ssid: document.getElementById('mg-ssid').value, password: document.getElementById('mg-pw').value,
+    hidden: document.getElementById('mg-hidden').checked, band: v('mg-band'), channel: num('mg-channel'), width: num('mg-width'),
+    country: v('mg-country'), ap_fallback: document.getElementById('mg-fallback').checked,
+    ap_ip: v('mg-ip'), ap_prefix: num('mg-prefix'), dhcp_start: v('mg-start'), dhcp_end: v('mg-end'), dhcp_lease: v('mg-lease'),
+    allow_gui: document.getElementById('mg-gui').checked, allow_ssh: document.getElementById('mg-ssh').checked, ssh_port: num('mg-sshport'),
+    client_isolation: document.getElementById('mg-iso').checked, apply: !!apply,
+  };
+  if (apply && !confirm('Apply now? A running management AP restarts and its clients reconnect.')) return;
+  const d = await mgmtCall('/api/network/mgmt-ap', body);
+  if (d) mgmtRefresh();
 }
