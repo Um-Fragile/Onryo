@@ -411,3 +411,7 @@ textarea.form-input { min-height: 200px; font-family: monospace; resize: vertica
 #app-shell.sidebar-hidden .sidebar > :not(.sidebar-logo):not(.hamburger) { display: none; }
 #app-shell.sidebar-hidden .logo-text { display: none; }
 .sidebar { transition: width 0.15s; }
+
+/* Dashboard Network Adapters card: text follows the card's A-/A+ content scale (--cs) */
+.dash-card .card-value.adapter-list { font-size: calc(1rem * var(--cs, 1)); }
+.dash-card .card-value.adapter-list .pill { font-size: 0.75em; }

@@ -262,7 +262,7 @@ async function populateWidgets() {
       const adapters = await fetch('/api/network/adapters').then(r => r.json());
       const esc = (t) => String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
       const stateOf = (a) => a.mode === 'monitor' ? ['mon', 'pill-running'] : a.state === 'up' ? ['up', 'pill-running'] : ['down', 'pill-stopped'];
-      el.style.fontSize = '1rem';
+      el.classList.add('adapter-list');   // sized by --cs in app.css so the A-/A+ buttons scale it
       el.innerHTML = adapters.length ? adapters.map(a => {
         const [txt, cls] = stateOf(a);
         return `<div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.15rem 0">
