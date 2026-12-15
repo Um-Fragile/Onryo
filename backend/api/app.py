@@ -737,6 +737,9 @@ async def api_packages_remove_megacmd(_token: str = Depends(require_auth)):
 @app.get("/api/dashboard/widgets")
 def dashboard_widgets():
     with get_db() as db:
+        # Self-heal: cards added in newer versions appear without needing a restart / DB re-init.
+        db.execute("INSERT OR IGNORE INTO dashboard_widgets (widget_key, label, enabled, position) "
+                   "VALUES ('network_adapters', 'Network Adapters', 1, 7)")
         rows = db.execute("SELECT * FROM dashboard_widgets ORDER BY position").fetchall()
         return [dict(r) for r in rows]
 

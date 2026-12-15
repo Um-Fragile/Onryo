@@ -233,13 +233,16 @@ const Router = (() => {
 // Logout button
 // ---------------------------------------------------------------------------
 function setupSidebarToggle() {
-  // Collapsed by default: only the Onryo emoji shows, on a narrow blue rail. Tap the emoji to expand/collapse.
+  // Collapsed by default: a narrow blue rail with the Onryo emoji (always visible) and a hamburger button.
+  // The hamburger expands / collapses the menu. Delegated so it works whatever the DOM is doing.
   const shell = document.getElementById("app-shell");
-  const logo = document.getElementById("sidebar-toggle");
-  if (!shell || !logo) return;
-  const toggle = () => shell.classList.toggle("sidebar-hidden");
-  logo.addEventListener("click", toggle);
-  logo.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
+  if (!shell) return;
+  document.addEventListener("click", (e) => {
+    const btn = e.target.closest && e.target.closest("#sidebar-hamburger");
+    if (!btn) return;
+    const hidden = shell.classList.toggle("sidebar-hidden");
+    btn.setAttribute("aria-expanded", hidden ? "false" : "true");
+  });
 }
 
 function setupLogout() {
