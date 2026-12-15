@@ -1155,6 +1155,41 @@ EOF
     done
     ;;
 
+  # --- host power / OS update (System page; the API gates these behind an opt-in switch) ----------
+  host-power)
+    MODE="${1:-}"
+    case "$MODE" in
+      reboot|poweroff) ;;
+      *) log "host-power: bad mode '$MODE'"; exit 1 ;;
+    esac
+    log "host-power $MODE in 3s"
+    # Delay so the HTTP response reaches the browser before the box goes down.
+    if command -v systemd-run &>/dev/null; then
+      systemd-run --quiet --no-block --on-active=3 --unit="onryo-host-$MODE" /bin/systemctl "$MODE"
+    else
+      ( sleep 3; /bin/systemctl "$MODE" ) >/dev/null 2>&1 &
+    fi
+    ;;
+
+  host-update)
+    if systemctl is-active --quiet onryo-host-update 2>/dev/null; then
+      log "host-update already running"; echo "already running"; exit 0
+    fi
+    mkdir -p /var/log/onryo
+    : > /var/log/onryo/host-update.log
+    chmod 644 /var/log/onryo/host-update.log
+    log "host-update starting (apt-get update + upgrade)"
+    # Runs detached as its own transient unit: it takes minutes and must survive the API request.
+    systemd-run --quiet --no-block --collect --unit=onryo-host-update \
+      --setenv=DEBIAN_FRONTEND=noninteractive --setenv=NEEDRESTART_MODE=a \
+      /bin/bash -c 'exec >>/var/log/onryo/host-update.log 2>&1
+        echo "== update started $(date -u +%FT%TZ)"
+        apt-get update && apt-get -y -o Dpkg::Options::=--force-confold upgrade; rc=$?
+        echo "== update finished rc=$rc $(date -u +%FT%TZ)"
+        [ -f /var/run/reboot-required ] && echo "== a reboot is required to finish the update"
+        exit $rc'
+    ;;
+
   # --- uninstall -----------------------------------------------------------
   uninstall)
     log "uninstall triggered"

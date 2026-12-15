@@ -43,6 +43,7 @@ from docker_manager.docker_manager import (
     status as docker_status, get_client as docker_get_client)
 from mega_manager import mega_manager as mega
 from file_manager import file_manager as fsm
+from host_manager import host_manager as host
 from package_manager.package_manager import (
     get_status as pkg_get_status,
     install_docker, remove_docker, install_megacmd, remove_megacmd,
@@ -683,6 +684,58 @@ def api_fs_delete(path: str, recursive: bool = False, _token: str = Depends(requ
     _fs(fsm.delete_path, path, recursive)
     log_event("system", f"Files: deleted {path}")
     return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# Host power + OS update (opt-in)
+# ---------------------------------------------------------------------------
+
+def _host(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except host.HostError as exc:
+        raise HTTPException(exc.status, str(exc))
+    except OSError as exc:
+        raise HTTPException(500, f"File system error: {exc}")
+
+
+@app.get("/api/system/host")
+def api_host_info(_token: str = Depends(require_auth)):
+    return _host(host.info)
+
+
+class HostConfigRequest(BaseModel):
+    allow_actions: bool
+
+
+@app.post("/api/system/host/config")
+def api_host_config(body: HostConfigRequest, _token: str = Depends(require_auth)):
+    cfg = _host(host.set_allow_actions, body.allow_actions)
+    log_event("system", f"Host power/update actions {'enabled' if body.allow_actions else 'disabled'}")
+    return cfg
+
+
+class HostPowerRequest(BaseModel):
+    action: str          # "reboot" | "poweroff"
+
+
+@app.post("/api/system/host/power")
+def api_host_power(body: HostPowerRequest, _token: str = Depends(require_auth)):
+    _host(host.power, body.action)
+    log_event("system", f"Host {body.action} requested from the GUI")
+    return {"ok": True, "action": body.action}
+
+
+@app.post("/api/system/host/update")
+def api_host_update(_token: str = Depends(require_auth)):
+    _host(host.start_update)
+    log_event("system", "Host OS update started from the GUI")
+    return {"ok": True}
+
+
+@app.get("/api/system/host/update")
+def api_host_update_status(_token: str = Depends(require_auth)):
+    return _host(host.update_status)
 
 
 # ---------------------------------------------------------------------------

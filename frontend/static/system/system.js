@@ -17,6 +17,9 @@ async function renderSystem() {
     </p>
     <div id="packages-table">Loading...</div>
 
+    <h2 class="section-heading" style="margin-top:2rem">Host Device</h2>
+    <div class="card" style="max-width:640px" id="host-card">Loading...</div>
+
     <h2 class="section-heading" style="margin-top:2rem">Danger Zone</h2>
     <div class="card" style="border-color:#dc2626;max-width:480px">
       <p style="margin-bottom:1rem;color:var(--text-muted)">
@@ -33,6 +36,7 @@ async function renderSystem() {
   renderAppSettings(settings);
   renderWidgetConfig(widgets);
   loadPackages();
+  loadHost();
 }
 
 async function loadPackages() {
@@ -177,4 +181,86 @@ async function confirmUninstall() {
   });
   // Trigger uninstall via helper
   alert('Uninstall initiated. Check /var/log/onryo-uninstall.log for progress.');
+}
+
+
+// ---- Host power / OS update (opt-in) ---------------------------------------
+let _hostTimer = null;
+
+async function hostApi(url, opts) {
+  const res = await fetch(url, opts);
+  let data = null;
+  try { data = await res.json(); } catch {}
+  if (!res.ok) throw new Error((data && data.detail) || ('HTTP ' + res.status));
+  return data;
+}
+
+async function loadHost() {
+  const el = document.getElementById('host-card');
+  if (!el) return;
+  let h;
+  try { h = await hostApi('/api/system/host'); }
+  catch (e) { el.innerHTML = `<span style="color:var(--danger)">Unavailable: ${e.message}</span>`; return; }
+  const on = h.allow_actions;
+  const dis = on ? '' : 'disabled';
+  el.innerHTML = `
+    <div style="display:flex;gap:.6rem;align-items:center;margin-bottom:.75rem">
+      <label class="toggle-switch" title="Allow restart / shut down / update">
+        <input type="checkbox" id="host-allow" ${on ? 'checked' : ''} onchange="hostSetAllow(this.checked)">
+        <span class="toggle-slider"></span>
+      </label>
+      <span>Allow power &amp; update actions <span style="color:var(--text-muted)">(${on ? 'on' : 'off'})</span></span>
+    </div>
+    <div style="display:flex;gap:.5rem;flex-wrap:wrap">
+      <button class="btn btn-ghost" ${dis} onclick="hostPower('reboot')">Restart host</button>
+      <button class="btn btn-danger" ${dis} onclick="hostPower('poweroff')">Shut down host</button>
+      <button class="btn btn-primary" id="host-update-btn" ${dis} onclick="hostUpdate()">Update host (apt upgrade)</button>
+    </div>
+    <div id="host-reboot-note" style="color:var(--warning,#d29922);margin-top:.5rem" ${h.reboot_required ? '' : 'hidden'}>A reboot is required to finish applying updates.</div>
+    <div style="color:var(--text-muted);font-size:.8rem;margin-top:.5rem">Shutting down needs physical access to power the device back on. Updates run in the background and keep going if you leave the page.</div>
+    <pre id="host-update-log" class="log-output" style="margin-top:.75rem;max-height:260px;overflow:auto;white-space:pre-wrap" ${(h.log || h.running) ? '' : 'hidden'}>${(h.log || '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]))}</pre>`;
+  if (h.running) hostPollUpdate();
+}
+
+async function hostSetAllow(on) {
+  if (on && !confirm('Allow this GUI to restart, shut down and update the host device?')) {
+    document.getElementById('host-allow').checked = false; return;
+  }
+  try { await hostApi('/api/system/host/config', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({allow_actions: on})}); }
+  catch (e) { alert(e.message); }
+  loadHost();
+}
+
+async function hostPower(action) {
+  const word = action === 'reboot' ? 'RESTART' : 'SHUT DOWN';
+  if (!confirm(`${word} the host device now?\nAll services and connections (including this page) will go down.`)) return;
+  try {
+    await hostApi('/api/system/host/power', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action})});
+    document.getElementById('host-card').insertAdjacentHTML('beforeend',
+      `<div style="margin-top:.75rem;color:var(--warning,#d29922)">${action === 'reboot' ? 'Restarting' : 'Shutting down'} in a few seconds…</div>`);
+  } catch (e) { alert(e.message); }
+}
+
+async function hostUpdate() {
+  if (!confirm('Run apt-get update + upgrade on the host now? This can take several minutes.')) return;
+  try { await hostApi('/api/system/host/update', {method: 'POST'}); }
+  catch (e) { alert(e.message); return; }
+  const log = document.getElementById('host-update-log'); if (log) { log.hidden = false; log.textContent = 'Starting…'; }
+  hostPollUpdate();
+}
+
+function hostPollUpdate() {
+  if (_hostTimer) clearInterval(_hostTimer);
+  const tick = async () => {
+    const log = document.getElementById('host-update-log');
+    if (!log) { clearInterval(_hostTimer); _hostTimer = null; return; }
+    try {
+      const u = await hostApi('/api/system/host/update');
+      log.hidden = false; log.textContent = u.log || '(no output yet)'; log.scrollTop = log.scrollHeight;
+      const btn = document.getElementById('host-update-btn'); if (btn) btn.disabled = u.running || !document.getElementById('host-allow').checked;
+      const note = document.getElementById('host-reboot-note'); if (note) note.hidden = !u.reboot_required;
+      if (!u.running) { clearInterval(_hostTimer); _hostTimer = null; }
+    } catch (_) {}
+  };
+  tick(); _hostTimer = setInterval(tick, 3000);
 }
