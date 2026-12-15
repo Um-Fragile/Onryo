@@ -1582,5 +1582,15 @@ if frontend_path.exists():
 
     @app.get("/{full_path:path}", include_in_schema=False)
     async def serve_spa(full_path: str):
+        # Stamp every /static/... URL with the newest file mtime so a browser holding stale cached JS/CSS
+        # (cached before revalidation headers existed) fetches the current files.
+        import re as _re
+        from fastapi.responses import HTMLResponse
         index = frontend_path / "index.html"
-        return FileResponse(str(index))
+        try:
+            ver = str(int(max(f.stat().st_mtime for f in (frontend_path / "static").rglob("*") if f.is_file())))
+            html = _re.sub(r'(src|href)="(/static/[^"?]+)"', lambda m: f'{m.group(1)}="{m.group(2)}?v={ver}"',
+                           index.read_text(encoding="utf-8"))
+            return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+        except OSError:
+            return FileResponse(str(index))
