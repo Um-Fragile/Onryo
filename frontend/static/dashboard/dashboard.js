@@ -255,6 +255,23 @@ async function populateWidgets() {
     if (el) el.textContent = `${up} / ${adapters.length} adapters up`;
   } catch {}
 
+  // Network adapters: one row per adapter with up / down / mon
+  if (document.getElementById('wval-network_adapters')) {
+    const el = document.getElementById('wval-network_adapters');
+    try {
+      const adapters = await fetch('/api/network/adapters').then(r => r.json());
+      const esc = (t) => String(t).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+      const stateOf = (a) => a.mode === 'monitor' ? ['mon', 'pill-running'] : a.state === 'up' ? ['up', 'pill-running'] : ['down', 'pill-stopped'];
+      el.style.fontSize = '1rem';
+      el.innerHTML = adapters.length ? adapters.map(a => {
+        const [txt, cls] = stateOf(a);
+        return `<div style="display:flex;justify-content:space-between;align-items:center;gap:.5rem;padding:.15rem 0">
+          <span title="${esc(a.name)} · ${esc(a.type)} · ${esc(a.role || '')}">${esc(a.friendly_name || a.name)} <span style="color:var(--text-muted);font-size:.8em">${esc(a.name)}</span></span>
+          <span class="pill ${cls}">${txt}</span></div>`;
+      }).join('') : 'No adapters found';
+    } catch { el.textContent = 'Unavailable'; }
+  }
+
   // System resources, temperature and battery all come from ONE request.
   const needRes = ['system_resources', 'temperature', 'battery', 'disk_space']
     .some(k => document.getElementById('wval-' + k));

@@ -15,12 +15,11 @@
   <div id="page-login" hidden></div>
 
   <!-- ===== App shell (hidden until authed) ===== -->
-  <button type="button" id="sidebar-open" class="logo-btn sidebar-open" title="Show menu" hidden>&#128121;</button>
   <div id="app-shell" class="sidebar-hidden">
     <!-- Sidebar navigation -->
     <nav class="sidebar">
-      <div class="sidebar-logo">
-        <button type="button" class="logo-icon logo-btn" id="sidebar-close" title="Hide menu">&#128121;</button>
+      <div class="sidebar-logo" id="sidebar-toggle" role="button" tabindex="0" title="Show / hide menu">
+        <span class="logo-icon">&#128121;</span>
         <span class="logo-text">Onryo</span>
       </div>
 

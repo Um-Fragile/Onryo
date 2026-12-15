@@ -65,7 +65,8 @@ INSERT OR IGNORE INTO dashboard_widgets (widget_key, label, enabled, position) V
     ('network_status',  'Network Status',     1, 3),
     ('service_health',  'Service Health',     1, 4),
     ('temperature',     'Temperature',        1, 5),
-    ('disk_space',      'Disk Space',         1, 6);
+    ('disk_space',      'Disk Space',         1, 6),
+    ('network_adapters','Network Adapters',   1, 7);
 
 CREATE TABLE IF NOT EXISTS app_settings (
     key   TEXT PRIMARY KEY,

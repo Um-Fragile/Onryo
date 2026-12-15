@@ -199,9 +199,6 @@ const Router = (() => {
     // attribute would be overridden by that rule).
     const shell = document.getElementById("app-shell");
     if (shell) shell.style.display = (name === "login") ? "none" : "flex";
-    // Floating menu button only exists while logged in (the sidebar is hidden by default)
-    const opener = document.getElementById("sidebar-open");
-    if (opener) opener.hidden = (name === "login") || !shell.classList.contains("sidebar-hidden");
 
     // Hide all pages
     Object.values(pages).forEach(p => {
@@ -236,16 +233,13 @@ const Router = (() => {
 // Logout button
 // ---------------------------------------------------------------------------
 function setupSidebarToggle() {
+  // Collapsed by default: only the Onryo emoji shows, on a narrow blue rail. Tap the emoji to expand/collapse.
   const shell = document.getElementById("app-shell");
-  const opener = document.getElementById("sidebar-open");
-  const closer = document.getElementById("sidebar-close");
-  if (!shell || !opener || !closer) return;
-  const set = (hidden) => {
-    shell.classList.toggle("sidebar-hidden", hidden);
-    opener.hidden = !hidden || shell.style.display === "none";
-  };
-  opener.addEventListener("click", () => set(false));
-  closer.addEventListener("click", () => set(true));
+  const logo = document.getElementById("sidebar-toggle");
+  if (!shell || !logo) return;
+  const toggle = () => shell.classList.toggle("sidebar-hidden");
+  logo.addEventListener("click", toggle);
+  logo.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); } });
 }
 
 function setupLogout() {

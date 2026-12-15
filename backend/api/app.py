@@ -60,6 +60,18 @@ logging.basicConfig(level=logging.INFO)
 FRONTEND_DIR = os.environ.get("ONRYO_FRONTEND", "/opt/onryo/frontend")
 
 app = FastAPI(title="Onryo", version="1.0.0")
+
+
+@app.middleware("http")
+async def _revalidate_static(request: Request, call_next):
+    """The GUI has no build step / hashed filenames: make browsers revalidate JS/CSS/HTML on every load
+    so an update is never masked by a stale cached copy."""
+    response = await call_next(request)
+    if request.url.path == "/" or request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
@@ -735,7 +747,7 @@ class WidgetUpdateRequest(BaseModel):
 
 
 _DEFAULT_WIDGET_ORDER = ["battery", "system_resources", "docker_status", "network_status",
-                         "service_health", "temperature", "disk_space"]
+                         "service_health", "temperature", "disk_space", "network_adapters"]
 
 
 class LayoutItem(BaseModel):

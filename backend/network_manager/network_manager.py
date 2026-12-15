@@ -67,6 +67,16 @@ def set_friendly_name(mac: str, name: str) -> None:
 # Adapter type / capability detection
 # ---------------------------------------------------------------------------
 
+def iface_mode(name: str) -> str:
+    """'monitor' when the interface is in monitor mode (ARPHRD_IEEE80211_RADIOTAP = 803), else 'managed'."""
+    try:
+        if (Path("/sys/class/net") / name / "type").read_text().strip() in ("803", "802"):
+            return "monitor"
+    except OSError:
+        pass
+    return "managed"
+
+
 def is_wireless(iface: str) -> bool:
     """True if *iface* is a wireless (802.11) adapter."""
     base = Path("/sys/class/net") / iface
@@ -290,6 +300,7 @@ def discover_adapters() -> list[dict]:
             "cap_monitor": chip["monitor"] if chip else None,
             "note": chip["note"] if chip else "",
             "state": state,
+            "mode": iface_mode(iface.name),
             "role": role,
             "friendly_name": friendly,
         })
@@ -376,6 +387,7 @@ def list_adapters() -> list[dict]:
             "mac": mac,
             "role": role,
             "state": state,
+            "mode": iface_mode(iface.name),
             "friendly_name": friendly_name,
             "type": adapter_type,
             "driver": driver,

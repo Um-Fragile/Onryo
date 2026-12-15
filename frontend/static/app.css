@@ -393,14 +393,15 @@ textarea.form-input { min-height: 200px; font-family: monospace; resize: vertica
 }
 .dash-ghost { position: fixed; pointer-events: none; opacity: .85; z-index: 1000; box-shadow: 0 10px 30px rgba(0,0,0,.5); }
 
-/* Sidebar is hidden unless the Onryo emoji is clicked (and clicking the emoji in the sidebar hides it again) */
-.logo-btn { background: none; border: 0; padding: 0; margin: 0; font: inherit; line-height: 1; cursor: pointer; }
-.logo-btn:hover { filter: brightness(1.25); }
-.sidebar-open {
-  position: fixed; top: 0.75rem; left: 0.75rem; z-index: 90;
-  font-size: 1.6rem; background: var(--sidebar-bg); border: 1px solid var(--border);
-  border-radius: 8px; padding: 0.3rem 0.5rem;
+/* Sidebar collapses to a narrow rail showing only the Onryo emoji (tap the emoji to expand / collapse).
+   The rail uses the theme's blue tint so it is clear there is a menu behind it. */
+.sidebar-logo { cursor: pointer; user-select: none; -webkit-tap-highlight-color: transparent; }
+.sidebar-logo .logo-icon { font-size: 1.6rem; line-height: 1; }
+.sidebar-logo:hover { filter: brightness(1.2); }
+#app-shell.sidebar-hidden .sidebar {
+  width: 56px; padding: 1.5rem 0.4rem; align-items: center; overflow: hidden;
+  background: var(--accent-dim);
 }
-.sidebar-open[hidden] { display: none; }
-#app-shell.sidebar-hidden .sidebar { display: none; }
-#app-shell.sidebar-hidden .content { padding-top: 4rem; }
+#app-shell.sidebar-hidden .sidebar > :not(.sidebar-logo) { display: none; }
+#app-shell.sidebar-hidden .logo-text { display: none; }
+.sidebar { transition: width 0.15s; }
