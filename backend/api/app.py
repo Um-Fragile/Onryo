@@ -42,6 +42,7 @@ from docker_manager.docker_manager import (
     restart_container, remove_container, container_logs, pull_image, list_images,
     status as docker_status, get_client as docker_get_client)
 from mega_manager import mega_manager as mega
+from file_manager import file_manager as fsm
 from package_manager.package_manager import (
     get_status as pkg_get_status,
     install_docker, remove_docker, install_megacmd, remove_megacmd,
@@ -605,6 +606,74 @@ def api_mega_delete(path: str, recursive: bool = False, _token: str = Depends(re
 
 
 # ---------------------------------------------------------------------------
+# Filesystem browser (independent of MEGA; changes are opt-in)
+# ---------------------------------------------------------------------------
+
+def _fs(fn, *args, **kwargs):
+    try:
+        return fn(*args, **kwargs)
+    except fsm.FileError as exc:
+        raise HTTPException(exc.status, str(exc))
+    except PermissionError as exc:
+        raise HTTPException(403, f"Permission denied: {exc.filename or ''}")
+    except OSError as exc:
+        raise HTTPException(500, f"File system error: {exc}")
+
+
+@app.get("/api/files")
+def api_fs_list(path: str = "/", _token: str = Depends(require_auth)):
+    return _fs(fsm.list_dir, path)
+
+
+@app.get("/api/files/config")
+def api_fs_config(_token: str = Depends(require_auth)):
+    return fsm.load_config()
+
+
+class FsConfigRequest(BaseModel):
+    allow_write: bool
+
+
+@app.post("/api/files/config")
+def api_fs_set_config(body: FsConfigRequest, _token: str = Depends(require_auth)):
+    cfg = _fs(fsm.set_allow_write, body.allow_write)
+    log_event("system", f"Filesystem browser changes {'enabled' if body.allow_write else 'disabled'}")
+    return cfg
+
+
+class FsMkdirRequest(BaseModel):
+    path: str = "/"
+    name: str
+
+
+@app.post("/api/files/mkdir")
+def api_fs_mkdir(body: FsMkdirRequest, _token: str = Depends(require_auth)):
+    _fs(fsm.make_dir, body.path, body.name)
+    return {"ok": True}
+
+
+@app.post("/api/files/upload")
+def api_fs_upload(path: str = "/", overwrite: bool = False, files: list[UploadFile] = File(...),
+                  _token: str = Depends(require_auth)):
+    done = [_fs(fsm.save_upload, path, f.filename or "", f.file, overwrite) for f in files]
+    log_event("system", f"Files: uploaded {len(done)} file(s) to {path}")
+    return {"ok": True, "uploaded": done}
+
+
+@app.get("/api/files/download")
+def api_fs_download(path: str, _token: str = Depends(require_auth)):
+    f = _fs(fsm.file_for_download, path)
+    return FileResponse(str(f), filename=f.name)
+
+
+@app.delete("/api/files")
+def api_fs_delete(path: str, recursive: bool = False, _token: str = Depends(require_auth)):
+    _fs(fsm.delete_path, path, recursive)
+    log_event("system", f"Files: deleted {path}")
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
 # Optional packages (Docker / MEGAcmd) – install or remove after the fact
 # ---------------------------------------------------------------------------
 
@@ -837,6 +906,36 @@ def _ws_token(websocket: WebSocket) -> str | None:
     return websocket.query_params.get("token") or websocket.cookies.get("session_token")
 
 
+def _tail_lines(path: Path, n: int = 200) -> list[str]:
+    """Last *n* lines of a file (reads only the final chunk)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, 2)
+            size = fh.tell()
+            fh.seek(max(0, size - 256 * 1024))
+            data = fh.read().decode("utf-8", errors="replace")
+    except OSError:
+        return []
+    return data.splitlines()[-n:]
+
+
+def _compose_containers(svc_path: str | None):
+    """Containers of the compose project living in *svc_path* (running or not)."""
+    client = docker_get_client()
+    found = {}
+    if svc_path:
+        real = os.path.realpath(svc_path)
+        for c in client.containers.list(all=True):
+            wd = (c.labels or {}).get("com.docker.compose.project.working_dir")
+            if wd and os.path.realpath(wd) == real:
+                found[c.id] = c
+        if not found:      # fall back to the default project name (directory name)
+            proj = os.path.basename(real.rstrip("/")).lower().replace(" ", "")
+            for c in client.containers.list(all=True, filters={"label": f"com.docker.compose.project={proj}"}):
+                found[c.id] = c
+    return list(found.values())
+
+
 @app.websocket("/ws/logs/{service_id}")
 async def log_stream(websocket: WebSocket, service_id: int):
     if not verify_ws_token(_ws_token(websocket)):
@@ -844,32 +943,88 @@ async def log_stream(websocket: WebSocket, service_id: int):
         return
     await websocket.accept()
     with get_db() as db:
-        row = db.execute("SELECT log_location FROM services WHERE id=?", (service_id,)).fetchone()
-    if not row or not row["log_location"]:
-        await websocket.send_text("No log file configured.")
+        row = db.execute("SELECT name, type, path, log_location FROM services WHERE id=?", (service_id,)).fetchone()
+    if not row:
+        await websocket.send_text("Unknown service.")
         await websocket.close()
         return
 
-    log_path = Path(row["log_location"])
-    try:
-        # The log file may not exist yet (service never ran). Wait for it
-        # instead of closing with a blank window; tell the user what's happening.
+    loop = asyncio.get_running_loop()
+    queue: asyncio.Queue = asyncio.Queue()
+    stops = []                      # container log streams to close on exit
+    tasks = []
+
+    def pump(container):
+        """Thread: push a container's log lines (history + follow) into the queue."""
+        label = container.name
+        try:
+            stream = container.logs(stream=True, follow=True, tail=200, timestamps=False)
+            stops.append(stream)
+            buf = b""
+            for chunk in stream:
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    loop.call_soon_threadsafe(queue.put_nowait, f"[{label}] " + line.decode("utf-8", "replace").rstrip())
+        except Exception as exc:
+            loop.call_soon_threadsafe(queue.put_nowait, f"[{label}] (log stream ended: {exc})")
+
+    async def follow_file(log_path: Path):
         notified = False
         while not log_path.exists():
             if not notified:
-                await websocket.send_text(f"(waiting for log output at {log_path} …)")
+                await queue.put(f"(waiting for log output at {log_path} ...)")
                 notified = True
             await asyncio.sleep(1.0)
-        with open(log_path, "r") as fh:
-            fh.seek(0, 2)  # seek to end
+        for line in _tail_lines(log_path):
+            await queue.put(line)
+        with open(log_path, "r", errors="replace") as fh:
+            fh.seek(0, 2)
             while True:
                 line = fh.readline()
                 if line:
-                    await websocket.send_text(line.rstrip())
+                    await queue.put(line.rstrip())
                 else:
                     await asyncio.sleep(0.5)
-    except (WebSocketDisconnect, FileNotFoundError):
+
+    try:
+        if row["type"] == "docker":
+            # A compose launcher's own log only holds `docker compose up` output; the real
+            # output (e.g. the Minecraft server) is in the containers, so stream those.
+            try:
+                containers = await asyncio.to_thread(_compose_containers, row["path"])
+            except Exception as exc:
+                containers = []
+                await queue.put(f"(Docker unavailable: {exc})")
+            if containers:
+                await queue.put(f"--- container logs: {', '.join(c.name for c in containers)} ---")
+                for c in containers:
+                    loop.run_in_executor(None, pump, c)
+            elif row["path"]:
+                await queue.put("(no containers found for this service yet; showing the launcher log)")
+            if row["log_location"]:
+                lp = Path(row["log_location"])
+                if lp.exists():
+                    await queue.put(f"--- launcher log ({lp}) ---")
+                    for line in _tail_lines(lp, 50):
+                        await queue.put(line)
+        elif row["log_location"]:
+            tasks.append(asyncio.create_task(follow_file(Path(row["log_location"]))))
+        else:
+            await websocket.send_text("No log file configured.")
+            return
+        while True:
+            await websocket.send_text(await queue.get())
+    except (WebSocketDisconnect, RuntimeError):
         pass
+    finally:
+        for t in tasks:
+            t.cancel()
+        for st in stops:
+            try:
+                st.close()
+            except Exception:
+                pass
 
 
 # ---------------------------------------------------------------------------

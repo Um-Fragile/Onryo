@@ -158,6 +158,7 @@ const Router = (() => {
     services:  { el: "page-services",  module: () => typeof renderServices  === "function"  && renderServices()   },
     network:   { el: "page-network",   module: () => typeof renderNetwork   === "function"  && renderNetwork()    },
     pentest:   { el: "page-pentest",   module: () => typeof renderPentestPage === "function" && renderPentestPage()  },
+    files:     { el: "page-files",     module: () => typeof renderFilesPage === "function" && renderFilesPage()  },
     docker:    { el: "page-docker",    module: () => typeof renderDocker    === "function"  && renderDocker()     },
     system:    { el: "page-system",    module: () => typeof renderSystem    === "function"  && renderSystem()     },
     help:      { el: "page-help",      module: () => typeof renderHelpPage  === "function"  && renderHelpPage()   },
@@ -198,6 +199,9 @@ const Router = (() => {
     // attribute would be overridden by that rule).
     const shell = document.getElementById("app-shell");
     if (shell) shell.style.display = (name === "login") ? "none" : "flex";
+    // Floating menu button only exists while logged in (the sidebar is hidden by default)
+    const opener = document.getElementById("sidebar-open");
+    if (opener) opener.hidden = (name === "login") || !shell.classList.contains("sidebar-hidden");
 
     // Hide all pages
     Object.values(pages).forEach(p => {
@@ -231,6 +235,19 @@ const Router = (() => {
 // ---------------------------------------------------------------------------
 // Logout button
 // ---------------------------------------------------------------------------
+function setupSidebarToggle() {
+  const shell = document.getElementById("app-shell");
+  const opener = document.getElementById("sidebar-open");
+  const closer = document.getElementById("sidebar-close");
+  if (!shell || !opener || !closer) return;
+  const set = (hidden) => {
+    shell.classList.toggle("sidebar-hidden", hidden);
+    opener.hidden = !hidden || shell.style.display === "none";
+  };
+  opener.addEventListener("click", () => set(false));
+  closer.addEventListener("click", () => set(true));
+}
+
 function setupLogout() {
   const btn = document.getElementById("logout-btn");
   if (!btn) return;
@@ -284,6 +301,7 @@ const Toast = (() => {
 document.addEventListener("DOMContentLoaded", () => {
   Theme.load();
   setupLogout();
+  setupSidebarToggle();
   document.getElementById("theme-toggle")?.addEventListener("click", Theme.cycle);
   Router.init();
 });

@@ -392,3 +392,15 @@ textarea.form-input { min-height: 200px; font-family: monospace; resize: vertica
   background: linear-gradient(135deg, transparent 50%, var(--accent) 50%); border-bottom-right-radius: 9px; touch-action: none;
 }
 .dash-ghost { position: fixed; pointer-events: none; opacity: .85; z-index: 1000; box-shadow: 0 10px 30px rgba(0,0,0,.5); }
+
+/* Sidebar is hidden unless the Onryo emoji is clicked (and clicking the emoji in the sidebar hides it again) */
+.logo-btn { background: none; border: 0; padding: 0; margin: 0; font: inherit; line-height: 1; cursor: pointer; }
+.logo-btn:hover { filter: brightness(1.25); }
+.sidebar-open {
+  position: fixed; top: 0.75rem; left: 0.75rem; z-index: 90;
+  font-size: 1.6rem; background: var(--sidebar-bg); border: 1px solid var(--border);
+  border-radius: 8px; padding: 0.3rem 0.5rem;
+}
+.sidebar-open[hidden] { display: none; }
+#app-shell.sidebar-hidden .sidebar { display: none; }
+#app-shell.sidebar-hidden .content { padding-top: 4rem; }

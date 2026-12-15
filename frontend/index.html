@@ -15,11 +15,12 @@
   <div id="page-login" hidden></div>
 
   <!-- ===== App shell (hidden until authed) ===== -->
-  <div id="app-shell">
+  <button type="button" id="sidebar-open" class="logo-btn sidebar-open" title="Show menu" hidden>&#128121;</button>
+  <div id="app-shell" class="sidebar-hidden">
     <!-- Sidebar navigation -->
     <nav class="sidebar">
       <div class="sidebar-logo">
-        <span class="logo-icon">&#128121;</span>
+        <button type="button" class="logo-icon logo-btn" id="sidebar-close" title="Hide menu">&#128121;</button>
         <span class="logo-text">Onryo</span>
       </div>
 
@@ -28,6 +29,7 @@
         <li><a href="#services"  class="nav-link" data-page="services">Services</a></li>
         <li><a href="#network"   class="nav-link" data-page="network">Network</a></li>
         <li><a href="#pentest"   class="nav-link" data-page="pentest">Pentest</a></li>
+        <li><a href="#files"     class="nav-link" data-page="files">Files</a></li>
         <li><a href="#docker"    class="nav-link" data-page="docker">Docker</a></li>
         <li><a href="#system"    class="nav-link" data-page="system">System</a></li>
       </ul>
@@ -48,6 +50,7 @@
       <div id="page-services"  hidden></div>
       <div id="page-network"   hidden></div>
       <div id="page-pentest"   hidden></div>
+      <div id="page-files"     hidden></div>
       <div id="page-docker"    hidden></div>
       <div id="page-system"    hidden></div>
       <div id="page-help"      hidden></div>
@@ -65,6 +68,7 @@
   <script src="/static/services/mega.js"></script>
   <script src="/static/network/network.js"></script>
   <script src="/static/network/pentest.js"></script>
+  <script src="/static/files/files.js"></script>
   <script src="/static/docker/docker.js"></script>
   <script src="/static/system/system.js"></script>
   <script src="/static/help/help.js"></script>
